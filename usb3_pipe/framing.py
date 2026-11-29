@@ -274,13 +274,18 @@ class LinkCommandPacketsBuffer(LiteXModule):
     expects it (PENDING_HP_TIMER). A Link Command of lc_sink is queued as soon as it is written and
     is output before any packet that has not been selected yet. The commands of lc_sink and of sink
     are written one at a time (a command in progress is never interleaved), lc_sink ones are never
-    fenced."""
+    fenced.
+
+    hold: no new packet selected (the Link Commands are still output, a selected packet completes):
+    used to let a Link Command about to be written (LGOOD_n of a received Header Packet) go before
+    the next packet. lc_lgood (with_lc_sink): pulse, an LGOOD_n written from lc_sink."""
     def __init__(self, layout, depth=256, command_depth=8, with_lc_sink=False):
         assert 4 <= command_depth <= depth
         log2_int(command_depth)
         self.sink   = sink   = stream.Endpoint(layout)
         self.source = source = stream.Endpoint(layout)
         self.drop   = Signal() # i: Drop the buffered entries.
+        self.hold   = Signal() # i: No new packet selected (Link Commands still output).
 
         # # #
 
@@ -366,6 +371,10 @@ class LinkCommandPacketsBuffer(LiteXModule):
             ).Elif(side_acc,
                 side_busy.eq(~lc_sink.last)
             )
+            # LGOOD_n written from lc_sink (Link Command Information of the payload entry).
+            self.lc_lgood = Signal() # o
+            lc_info = Cat(lc_sink.data[24:32], lc_sink.data[16:24])[:11]
+            self.comb += self.lc_lgood.eq(lc_done & ((lc_info & 0x7f0) == 0x000))
 
         # Output: Link Commands first (fenced ones after their barrier), packets otherwise.
         data_out        = Signal(cbits) # Packets read.
@@ -423,7 +432,7 @@ class LinkCommandPacketsBuffer(LiteXModule):
                     If(command_ready,
                         selected.eq(1),
                         busy.eq(1),
-                    ).Elif(data_allowed & data.source.valid,
+                    ).Elif(data_allowed & data.source.valid & ~self.hold,
                         selected.eq(0),
                         busy.eq(1),
                     )

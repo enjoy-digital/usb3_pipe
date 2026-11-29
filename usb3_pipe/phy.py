@@ -18,6 +18,7 @@ from litex.gen import *
 from litex.soc.interconnect import stream
 
 from usb3_pipe.common     import COM, SUB, SHP, SDP, SLC, LTSSM_PIPE_INTERFACE, EndiannessSwap, AsyncFIFO
+from usb3_pipe.common     import EPF
 from usb3_pipe.common     import Buffer
 from usb3_pipe.core       import USB3PIPE, Gen2PIPE, GEN2_PIPE_INTERFACE
 from usb3_pipe.datapath   import GEN2_DATA_WIDTH
@@ -102,12 +103,22 @@ class LinkWordsCDC(LiteXModule):
     sink_lc it is queued while the packet is still being stored, and output before it (or after the
     packet being output, at most one DPP time later).
 
+    hp_hold_cycles (link_words >= 2): a Header Packet received (SHP framing at the PIPE output) holds
+    the start of the next TX packet until its LGOOD_n is written to the packets buffer from sink_lc,
+    at most hp_hold_cycles pipe_cd cycles (0: no hold). The LGOOD_n then goes before the packet:
+    without the hold, a DPH + DPP starting while the LGOOD_n is on its way (Header Packet received
+    up to the Link Layer latency, ~0.35us, before) pushes it a whole DPP later (~2.1us more, ~2.45us
+    at the PIPE), at the limit of the partner's PENDING_HP_TIMER (3us) with the lines and PHYs
+    latencies: Recovery. Seen with Bulk IN at a steady ~80% load, where the partner's ACK TP of a
+    DPP arrives just before the next DPP is ready, at every DPP.
+
     gen2: Gen 2 capable PHY: deeper RX FIFO (the Link Layer, 64-bit at half the PIPE frequency,
     reads at about half the received rate and up to 8 Header Packets, Type 1/Type 2 credits, can be
     received after the throttling), throttling from a quarter. rx_depth: RX FIFO depth override
     (ex: devices without Bulk OUT endpoints, distributed RAM on small FPGAs).
     """
-    def __init__(self, pipe, pipe_cd, link_words=2, gen2=False, fifo_depth=32, rx_depth=None):
+    def __init__(self, pipe, pipe_cd, link_words=2, gen2=False, fifo_depth=32, rx_depth=None,
+        hp_hold_cycles=96):
         # layout: Gen 1 words/TX words (pairs with link_words=4), ext_layout: Link Layer words.
         layout     = [("data", 32), ("ctrl", 4)] if link_words == 1 else gen2_link_layout()
         ext_layout = layout if link_words != 4 else gen2_link_layout(4)
@@ -162,6 +173,29 @@ class LinkWordsCDC(LiteXModule):
             sync  = getattr(self.sync, pipe_cd)
             sync += tx_skid.reset.eq(~pipe.tx_ready)
             pipe_sink = tx_packets.sink
+
+            # Header Packet received: next TX packet held until its LGOOD_n is queued (see above).
+            if hp_hold_cycles:
+                # SHP framing word, EPF first or last (symbols order of the RX words).
+                shp      = SHP.value | (SHP.value << 8) | (SHP.value << 16)
+                rx_data  = rx_pipe.source.data
+                rx_shp   = Signal()
+                hold_cnt = Signal(max=hp_hold_cycles + 1)
+                self.comb += [
+                    rx_shp.eq(rx_pipe.source.valid & (rx_pipe.source.ctrl == 0xf) &
+                        ((rx_data == (shp | (EPF.value << 24))) |
+                         (rx_data == ((shp << 8) | EPF.value)))),
+                    tx_packets.hold.eq(hold_cnt != 0),
+                ]
+                sync += [
+                    If(rx_shp,
+                        hold_cnt.eq(hp_hold_cycles)
+                    ).Elif(tx_packets.lc_lgood | ~pipe.tx_ready,
+                        hold_cnt.eq(0)
+                    ).Elif(hold_cnt != 0,
+                        hold_cnt.eq(hold_cnt - 1)
+                    )
+                ]
 
         # TX: sys -> pipe_cd (registered ready: the Link Layer TX path from a register) -------------
         self.tx_cdc_buffer = tx_buffer = Buffer(layout, pipe_ready=True)

@@ -243,6 +243,61 @@ class TestTXLinkCommandsSink(unittest.TestCase):
             ordered = [f for f in main if f != command(0)]
             self.assertEqual([f for f in out if f in ordered], ordered, f"seed {seed}")
 
+    def test_hold_lets_a_command_written_later_go_before_a_stored_packet(self):
+        dut = LinkCommandPacketsBuffer(gen2_link_layout(), depth=128, with_lc_sink=True)
+        a = packet(0x100, 20)
+        good, credit = command(0), command(0x80)
+        out, lgood = [], []
+
+        def main_writer():
+            yield dut.hold.eq(1)
+            yield from push(dut.sink, a)
+
+        def side_writer():
+            # Written once the packet is stored: without the hold, the packet would go first.
+            for _ in range(60):
+                yield
+            yield from push(dut.lc_sink, good)
+            for _ in range(10):
+                yield
+            yield from push(dut.lc_sink, credit)
+
+        def monitor():
+            for cycle in range(400):
+                if (yield dut.lc_lgood):
+                    lgood.append(cycle)
+                if cycle == 150:
+                    yield dut.hold.eq(0)
+                yield
+
+        def reader():
+            out.extend((yield from collect(dut, 400)))
+
+        run_simulation(dut, [main_writer(), side_writer(), monitor(), reader()])
+        # Held packet after both commands, then released; lc_lgood for the LGOOD_n only.
+        self.assertEqual(out, [good, credit, a])
+        self.assertEqual(len(lgood), 1)
+
+    def test_hold_does_not_stop_the_link_commands_nor_a_selected_packet(self):
+        dut = LinkCommandPacketsBuffer(gen2_link_layout(), depth=128, with_lc_sink=True)
+        a = packet(0x100, 20)
+        good = command(0)
+        out = []
+
+        def writer():
+            yield from push(dut.sink, a)
+            for _ in range(4):
+                yield
+            # Packet selected (output running): the hold does not cut it, the command follows.
+            yield dut.hold.eq(1)
+            yield from push(dut.lc_sink, good)
+
+        def reader():
+            out.extend((yield from collect(dut, 300)))
+
+        run_simulation(dut, [writer(), reader()])
+        self.assertEqual(out, [a, good])
+
     def test_drop_clears_both_inputs(self):
         dut = LinkCommandPacketsBuffer(gen2_link_layout(), depth=128, with_lc_sink=True)
         out = []

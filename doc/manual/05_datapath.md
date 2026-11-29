@@ -336,6 +336,15 @@ PHY avoids this. The link layer sends LGOOD and LCRD there, with their own FIFO,
 the packet. They are queued while the packet is still being stored, and go out before it or right
 after the packet that is already being output.
 
+That still leaves one case: a Header Packet received just before the next packet starts. The link
+layer needs about 0.35 µs from the Header Packet at the PIPE to its LGOOD in the queue. If a
+packet is selected in that time, the LGOOD waits for the whole payload (about 2.45 µs at the
+PIPE, close to 3 µs at the host). With Bulk IN at a steady load of about 80% this happens at every
+packet: the host acknowledges a Data Packet just before the next one is ready. So a received
+Header Packet holds the start of the next transmitted packet until its LGOOD is in the queue, for at
+most `hp_hold_cycles` (`LinkWordsCDC`, 96 PIPE cycles, 0 disables it). Link Commands still go out
+during the hold and a packet already being output is never cut.
+
 ## Gen 1x2 lanes {#dp-lanes}
 
 Gen 1x2 runs two Gen 1 lanes in parallel, each with its own PIPE, 8b/10b, SKP handling and
