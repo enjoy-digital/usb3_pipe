@@ -81,7 +81,7 @@ class USB3DeviceCore(LiteXModule):
         # SuperSpeedPlus capable PHY (Gen 2, or Gen 1x2 Link interface): SuperSpeedPlus USB Device
         # Capability in the BOS (lane speed: 10Gbps Gen 2, 5Gbps Gen 1x2).
         if phy.ssp_capable:
-            descriptors.enable_ssp(lane_speed=phy.ssp_lane_speed)
+            descriptors.enable_ssp(lane_speed=getattr(phy, "ssp_lane_speed", 10))
 
         # Link Layer (Transfer Types of the endpoints for SuperSpeedPlus operation).
         ssp_tt = {0: TT_CONTROL}

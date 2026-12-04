@@ -723,8 +723,10 @@ class USB3PHY(LiteXModule):
         """LTSSM signals seen by the lanes logic (Gen 1x2): the LTSSM itself, or with pipe_cd a view
         in pipe_cd: the LTSSM outputs (controls) resynchronized to pipe_cd as one group
         (ltssm_to_pipe), the LTSSM inputs driven by the lanes logic resynchronized to sys
-        (pipe_to_ltssm; the lanes TS1/TS2 events, levels held a window, taken on their rising
-        edges)."""
+        (pipe_to_ltssm; the lanes TS1/TS2 events: their rising edges as pulses, and their levels,
+        held a window while the Ordered Sets are received at Gen 1x2, so that the LTSSM still sees
+        them after a state change that clears its TS evidence while the partner keeps sending
+        them)."""
         cd = self.pipe_cd
         if cd is None:
             return ltssm
@@ -744,11 +746,19 @@ class USB3PHY(LiteXModule):
             lt_s    = Signal(width, reset=ltssm_s.reset.value, name=f"lanes_{name}")
             setattr(lt, name, lt_s)
             if name in ["ts_rx_ts1", "ts_rx_ts1_inv", "ts_rx_ts2"]:
-                lt_d = Signal()
-                edge = Signal()
+                # Rising edges through the pulse synchronizer (single PIPE pulses: Gen 1x1 on the
+                # Configuration Lane) and the level resynchronized (lanes events held a window
+                # while the Ordered Sets are received, Gen 1x2: still seen after an LTSSM state
+                # change that clears its TS evidence).
+                lt_d  = Signal()
+                edge  = Signal()
+                pulse = Signal()
+                level = Signal()
                 L.sync += lt_d.eq(lt_s)
                 L.comb += edge.eq(lt_s & ~lt_d)
-                self.pipe_to_ltssm(name, edge, ltssm_s, cd)
+                self.pipe_to_ltssm(name, edge, pulse, cd)
+                self.specials += MultiReg(lt_s, level)
+                self.comb += ltssm_s.eq(pulse | level)
             else:
                 self.pipe_to_ltssm(name, lt_s, ltssm_s, cd)
         return lt
