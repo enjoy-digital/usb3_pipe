@@ -20,6 +20,7 @@ from litex.gen import *
 from litex.soc.interconnect import stream
 
 from usb3_pipe.common     import COM, SUB, SHP, SDP, SLC, LTSSM_PIPE_INTERFACE, EndiannessSwap, AsyncFIFO
+from usb3_pipe.common     import EPF
 from usb3_pipe.common     import Buffer
 from usb3_pipe.core       import USB3PIPE, Gen2PIPE, GEN2_PIPE_INTERFACE
 from usb3_pipe.datapath   import GEN2_DATA_WIDTH
@@ -97,18 +98,40 @@ class LinkWordsCDC(LiteXModule):
     than the FIFO latency). The RX path has no back-pressure (received
     words at the line rate: the Link Layer reads its words at least at the received words rate).
 
+    sink_lc (link_words >= 2, Gen 1 only PHY): a dedicated TX path for LGOOD/LCRD/LBAD Link Commands (sys, Gen 1
+    words: data, ctrl; the 2 words of a Link Command: framing, then payload, last on the payload),
+    through its own AsyncFIFO to the packets buffer (lc_sink). On sink a Link Command is behind the
+    DPH + DPP words the Link Layer is sending: it is stored after the whole packet, and output after
+    it (a DPP, ~2.1 us at 5 Gbps, later than the partner expects it, PENDING_HP_TIMER 3 us). From
+    sink_lc it is queued while the packet is still being stored, and output before it (or after the
+    packet being output, at most one DPP time later).
+
+    hp_hold_cycles (with sink_lc): a Header Packet received (SHP framing at the PIPE output) holds
+    the start of the next TX packet until its LGOOD_n is written to the packets buffer from sink_lc,
+    at most hp_hold_cycles pipe_cd cycles (0: no hold). The LGOOD_n then goes before the packet:
+    without the hold, a DPH + DPP starting while the LGOOD_n is on its way (Header Packet received
+    up to the Link Layer latency, ~0.35us, before) pushes it a whole DPP later (~2.1us more, ~2.45us
+    at the PIPE), at the limit of the partner's PENDING_HP_TIMER (3us) with the lines and PHYs
+    latencies: Recovery. Seen with Bulk IN at a steady ~80% load, where the partner's ACK TP of a
+    DPP arrives just before the next DPP is ready, at every DPP.
+
     gen2: Gen 2 capable PHY: deeper RX FIFO (the Link Layer, 64-bit at half the PIPE frequency,
     reads at about half the received rate and up to 8 Header Packets, Type 1/Type 2 credits, can be
     received after the throttling), throttling from a quarter. rx_depth: RX FIFO depth override
     (ex: devices without Bulk OUT endpoints, distributed RAM on small FPGAs).
     """
-    def __init__(self, pipe, pipe_cd, link_words=2, gen2=False, fifo_depth=32, rx_depth=None):
+    def __init__(self, pipe, pipe_cd, link_words=2, gen2=False, fifo_depth=32, rx_depth=None,
+        hp_hold_cycles=96):
         # layout: Gen 1 words/TX words (pairs with link_words=4), ext_layout: Link Layer words.
+        # Dedicated Link Commands path (sink_lc) and Header Packet hold: Gen 1 only PHYs (the Link
+        # Layer of a Gen 2 capable PHY sends its Link Commands on sink).
+        with_lc_path = (link_words >= 2) and not gen2
         layout     = [("data", 32), ("ctrl", 4)] if link_words == 1 else gen2_link_layout()
         ext_layout = layout if link_words != 4 else gen2_link_layout(4)
         self.pipe_rx_sink   = pipe_rx_sink   = stream.Endpoint(layout) # i (pipe_cd).
         self.pipe_rx_source = pipe_rx_source = stream.Endpoint(layout) # o (pipe_cd).
         self.rx_throttle    = Signal()                                   # o
+        self.sink_lc        = None # i (sys): Link Commands words, Gen 1 only (see above).
 
         # # #
 
@@ -123,7 +146,7 @@ class LinkWordsCDC(LiteXModule):
             ]
         else:
             self.tx_packets = tx_packets = ClockDomainsRenamer(pipe_cd)(
-                LinkCommandPacketsBuffer(layout))
+                LinkCommandPacketsBuffer(layout, with_lc_sink=with_lc_path))
             to_words = ClockDomainsRenamer(pipe_cd)(PairsToWords())
             # Registered PIPE output (timings: framing aligner to the Logical Idle filter decoding).
             rx_pipe  = ClockDomainsRenamer(pipe_cd)(stream.Buffer([("data", 32), ("ctrl", 4)]))
@@ -157,6 +180,29 @@ class LinkWordsCDC(LiteXModule):
             sync += tx_skid.reset.eq(~pipe.tx_ready)
             pipe_sink = tx_packets.sink
 
+            # Header Packet received: next TX packet held until its LGOOD_n is queued (see above).
+            if with_lc_path and hp_hold_cycles:
+                # SHP framing word, EPF first or last (symbols order of the RX words).
+                shp      = SHP.value | (SHP.value << 8) | (SHP.value << 16)
+                rx_data  = rx_pipe.source.data
+                rx_shp   = Signal()
+                hold_cnt = Signal(max=hp_hold_cycles + 1)
+                self.comb += [
+                    rx_shp.eq(rx_pipe.source.valid & (rx_pipe.source.ctrl == 0xf) &
+                        ((rx_data == (shp | (EPF.value << 24))) |
+                         (rx_data == ((shp << 8) | EPF.value)))),
+                    tx_packets.hold.eq(hold_cnt != 0),
+                ]
+                sync += [
+                    If(rx_shp,
+                        hold_cnt.eq(hp_hold_cycles)
+                    ).Elif(tx_packets.lc_lgood | ~pipe.tx_ready,
+                        hold_cnt.eq(0)
+                    ).Elif(hold_cnt != 0,
+                        hold_cnt.eq(hold_cnt - 1)
+                    )
+                ]
+
         # TX: sys -> pipe_cd (registered ready: the Link Layer TX path from a register) -------------
         self.tx_cdc_buffer = tx_buffer = Buffer(layout, pipe_ready=True)
         self.tx_cdc        = tx_cdc    = ClockDomainsRenamer({"write": "sys", "read": pipe_cd})(
@@ -168,6 +214,25 @@ class LinkWordsCDC(LiteXModule):
             self.comb += tx_narrower.source.connect(tx_buffer.sink)
             tx_sink = tx_narrower.sink
         self.sink = tx_sink # i (sys, ext_layout).
+
+        # TX Link Commands: sys -> pipe_cd (registered FIFO writes), words pairs entries of one word.
+        if with_lc_path:
+            lc_layout = [("data", 32), ("ctrl", 4)]
+            self.tx_lc_buffer = tx_lc_buffer = Buffer(lc_layout, pipe_ready=True)
+            self.tx_lc_cdc    = tx_lc_cdc    = ClockDomainsRenamer({"write": "sys", "read": pipe_cd})(
+                AsyncFIFO(lc_layout, 8))
+            self.sink_lc = tx_lc_buffer.sink # i (sys, Gen 1 words).
+            lc_sink = tx_packets.lc_sink
+            self.comb += [
+                tx_lc_buffer.source.connect(tx_lc_cdc.sink),
+                lc_sink.valid.eq(tx_lc_cdc.source.valid),
+                lc_sink.first.eq(tx_lc_cdc.source.first),
+                lc_sink.last.eq(tx_lc_cdc.source.last),
+                lc_sink.data.eq(tx_lc_cdc.source.data),
+                lc_sink.ctrl.eq(tx_lc_cdc.source.ctrl),
+                lc_sink.words.eq(1),
+                tx_lc_cdc.source.ready.eq(lc_sink.ready),
+            ]
         self.comb += [
             tx_buffer.source.connect(tx_cdc.sink),
             tx_cdc.source.connect(pipe_sink),
@@ -249,6 +314,7 @@ USB3PHY_LINK_INTERFACE = [
     ("ssp_capable",   "Gen 2 operation possible (SuperSpeedPlus Link Layer rules on gen2_active)."),
     ("gen2_active",   "Gen 2 (10Gbps) operation (0 if not ssp_capable)."),
     ("source_lc",     "LGOOD_n/LCRD_x Link Commands words not behind the RX words, enabled by source_lc_enable (None without)."),
+    ("sink_lc",       "Dedicated TX path for LGOOD_n/LCRD_x/LBAD Link Commands words, not behind the Header Packets/DPPs of sink (None without)."),
     ("rx_throttle",   "RX words buffered (pipe_cd): Rx Header Buffer credits held (0 without)."),
     ("rx_t2_credits", "Type 2 credits the partner may hold: 4 (no limit) or a Signal (runtime)."),
     ("ssp_lane_speed", "SuperSpeedPlus lane speed (Gbps, BOS): 10 (Gen 2), 5 (Gen 1x2 Link interface)."),
@@ -309,9 +375,11 @@ class USB3PHY(LiteXModule):
       objects); undriven inputs keep their reset values.
     - Capabilities and flow control (see USB3PHY_LINK_INTERFACE), always defined: `link_words`,
       `with_u1u2`, `ssp_capable`/`gen2_active` (Gen 2 operation), `source_lc` (fast Link Commands
-      path with `source_lc_enable`, None without), `rx_throttle` (RX words buffered with pipe_cd:
-      Rx Header Buffer credits held), `rx_t2_credits` (Type 2 credits the partner may hold),
-      `ssp_lane_speed` (SuperSpeedPlus lane speed in the BOS: 10, 5 with USB3PHYX2Link).
+      path with `source_lc_enable`, None without), `sink_lc` (dedicated TX path for the LGOOD_n/
+      LCRD_x/LBAD Link Commands, with pipe_cd, link_words >= 2 and a Gen 1 only PHY, None without),
+      `rx_throttle` (RX words buffered with pipe_cd: Rx Header Buffer credits held), `rx_t2_credits`
+      (Type 2 credits the partner may hold), `ssp_lane_speed` (SuperSpeedPlus lane speed in the BOS:
+      10, 5 with USB3PHYX2Link).
     """
     def __init__(self, serdes, sys_clk_freq, role="device", with_endianness_swap=True,
         timer_scale=1, lanes=1, x2_capable=True, gen2_capable=False, deskew_depth=8, link_words=1,
@@ -341,6 +409,7 @@ class USB3PHY(LiteXModule):
         self.gen2_active   = Constant(0, 1)
         self.source_lc     = None
         self.rx_throttle   = Constant(0, 1)
+        self.sink_lc       = None # Dedicated Link Commands path (add_pipe_cd_datapath, Gen 1 words).
         self.rx_t2_credits = 4 # Type 2 credits (SuperSpeedPlus) the partner may hold, 4: no limit.
         self.ssp_lane_speed = 10 # Gbps (Gen 2).
 
@@ -842,6 +911,7 @@ class USB3PHY(LiteXModule):
         if not gen2:
             self.comb += link_cdc.pipe_rx_source.connect(link_cdc.pipe_rx_sink)
             self.sink        = link_cdc.sink
+            self.sink_lc     = link_cdc.sink_lc
             self.source      = link_cdc.source
             self.rx_throttle = link_cdc.rx_throttle
             return
@@ -1263,6 +1333,7 @@ class USB3PHYX1Link(LiteXModule):
         self.ssp_capable    = False
         self.gen2_active    = Constant(0, 1)
         self.source_lc      = None
+        self.sink_lc        = None
         self.rx_throttle    = Constant(0, 1)
         self.rx_t2_credits  = 4
         self.ssp_lane_speed = 10
@@ -1390,6 +1461,7 @@ class USB3PHYX2Link(LiteXModule):
         self.ssp_capable    = True
         self.gen2_active    = phy.x2
         self.source_lc      = None
+        self.sink_lc        = None
         self.rx_throttle    = Constant(0, 1)
         self.rx_t2_credits  = 4
 

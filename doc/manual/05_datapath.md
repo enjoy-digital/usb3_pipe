@@ -326,6 +326,27 @@ Link Commands have their own queue. LGOOD, LCRD and LBAD go out before the buffe
 packet boundary, so acknowledgements and credits are not delayed behind Data Packets. The other
 Link Commands, such as LRTY, keep their place between the packets (`LinkCommandPacketsBuffer`).
 
+A Link Command that the link layer sends on `sink` is still behind the packet it is sending. A
+Data Packet Header with a 1024-byte payload takes about 2.1 µs at 5 Gbps. If the host sends a Header
+Packet (for example an ITP or the acknowledgement of the previous Data Packet) just after that
+packet has started, the LGOOD for it can only be written after the whole packet is stored, which is
+when the packet becomes ready, and it leaves after the packet: up to a payload later than the
+host's PENDING_HP_TIMER (3 µs) allows, and the host recovers the link. The `sink_lc` input of the
+PHY avoids this. The link layer sends LGOOD, LBAD and LCRD there, with their own FIFO, concurrently
+with the packet (the LBAD behind the LGOODs of the Header Packets received before the bad one, so
+in their order on the wire). `sink_lc` exists with `pipe_cd`, word pairs and a Gen 1 only PHY: the
+link layer of a Gen 2 capable PHY sends its Link Commands on `sink`. They are queued while the packet is still being stored, and go out before it or right
+after the packet that is already being output.
+
+That still leaves one case: a Header Packet received just before the next packet starts. The link
+layer needs about 0.35 µs from the Header Packet at the PIPE to its LGOOD in the queue. If a
+packet is selected in that time, the LGOOD waits for the whole payload (about 2.45 µs at the
+PIPE, close to 3 µs at the host). With Bulk IN at a steady load of about 80% this happens at every
+packet: the host acknowledges a Data Packet just before the next one is ready. So a received
+Header Packet holds the start of the next transmitted packet until its LGOOD is in the queue, for at
+most `hp_hold_cycles` (`LinkWordsCDC`, 96 PIPE cycles, 0 disables it). Link Commands still go out
+during the hold and a packet already being output is never cut.
+
 ## Gen 1x2 lanes {#dp-lanes}
 
 Gen 1x2 runs two Gen 1 lanes in parallel, each with its own PIPE, 8b/10b, SKP handling and
