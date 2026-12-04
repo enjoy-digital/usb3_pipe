@@ -332,8 +332,10 @@ Packet (for example an ITP or the acknowledgement of the previous Data Packet) j
 packet has started, the LGOOD for it can only be written after the whole packet is stored, which is
 when the packet becomes ready, and it leaves after the packet: up to a payload later than the
 host's PENDING_HP_TIMER (3 µs) allows, and the host recovers the link. The `sink_lc` input of the
-PHY avoids this. The link layer sends LGOOD and LCRD there, with their own FIFO, concurrently with
-the packet. They are queued while the packet is still being stored, and go out before it or right
+PHY avoids this. The link layer sends LGOOD, LBAD and LCRD there, with their own FIFO, concurrently
+with the packet (the LBAD behind the LGOODs of the Header Packets received before the bad one, so
+in their order on the wire). `sink_lc` exists with `pipe_cd`, word pairs and a Gen 1 only PHY: the
+link layer of a Gen 2 capable PHY sends its Link Commands on `sink`. They are queued while the packet is still being stored, and go out before it or right
 after the packet that is already being output.
 
 That still leaves one case: a Header Packet received just before the next packet starts. The link

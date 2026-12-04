@@ -190,7 +190,8 @@ class TestLinkCommandsPath(unittest.TestCase):
             dpps = [p for p in decode_packets([(d, c) for _, d, c in sink]) if p[0] == "DPP"]
             self.assertEqual([list(p[1]) for p in dpps], payloads, f"seed {seed}")
             self.assertEqual([p[2] for p in dpps], [True]*packets)
-            # The dedicated path only carries LGOOD/LCRD (no LBAD/LRTY).
+            # The dedicated path only carries LGOOD/LCRD here (no LRTY ever, no LBAD without a bad
+            # Header Packet).
             infos = [info for info, _ in lc_infos(lc)]
             self.assertTrue(all((i & 0x7f0) == 0x000 or (i & 0x7f8) == 0x080 or (i & 0x7fc) == 0x084
                 for i in infos), [hex(i) for i in infos])

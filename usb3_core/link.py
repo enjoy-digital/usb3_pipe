@@ -845,9 +845,9 @@ class USB3LinkLayer(LiteXModule):
         # LGOOD_n overtaken by the LBAD makes it retransmit an accepted Header Packet, received with
         # a Header Sequence Number error: Recovery; seen on hardware in full duplex, the Link
         # Commands waiting behind a transmitted DPP).
-        # With a dedicated Link Commands path (PHY sink_lc) the LGOOD_n/LCRD_x are sent by their
-        # own sender (below), concurrently with the packets: not by this selection. The LBAD still
-        # waits for the LGOOD_n to send.
+        # With a dedicated Link Commands path (PHY sink_lc) the LGOOD_n/LBAD/LCRD_x are sent by their
+        # own sender (below), concurrently with the packets: not by this selection (the LBAD behind
+        # the LGOOD_n in the same path, so in their order on the wire).
         has_lc_path = getattr(phy, "sink_lc", None) is not None
         self.comb += [
             If(~pm_block,
@@ -855,7 +855,7 @@ class USB3LinkLayer(LiteXModule):
                     sel_lrty.eq(1), lc_sel.eq(LCMD_LRTY)
                 ).Elif((lgood_seq != rx_seq) & (not has_lc_path),
                     sel_lgood.eq(1), lc_sel.eq(LCMD_LGOOD | lgood_seq)
-                ).Elif(lbad_pending & (lgood_seq == rx_seq),
+                ).Elif(lbad_pending & (lgood_seq == rx_seq) & (not has_lc_path),
                     sel_lbad.eq(1), lc_sel.eq(LCMD_LBAD)
                 ).Elif((lcrd_pending != 0) & (~rx_throttle | (lcrd_adv != 0)) & (not has_lc_path),
                     sel_lcrd.eq(1), lc_sel.eq(LCMD_LCRD | lcrd_idx)
@@ -1039,12 +1039,14 @@ class USB3LinkLayer(LiteXModule):
             If(tx_ready, NextState("IDLE"))
         )
 
-        # Dedicated Link Commands sender (PHY sink_lc): LGOOD_n, LCRD_x and LCRD2_x, in this order,
-        # while the main TX stream sends a Header Packet or a DPP. Not while a LRTY, LAU or LXU is
-        # pending (their order with the LGOOD_n/LCRD_x is kept by the main stream: sent before, and
-        # a LBAD already waits for the LGOOD_n to send), nor LCRD_x while a LBAD is pending.
+        # Dedicated Link Commands sender (PHY sink_lc): LGOOD_n, LBAD (once the LGOOD_n of the Header
+        # Packets received before the bad one are sent), LCRD_x and LCRD2_x, in this order, while the
+        # main TX stream sends a Header Packet or a DPP. Not while a LRTY, LAU or LXU is pending
+        # (their order with these Link Commands is kept by the main stream: sent before), nor LCRD_x
+        # while a LBAD is pending.
         lc_sent      = Signal() # Link Command sent by the dedicated sender (pulse, as tx_sent_lc).
         lc_sel_lgood = Signal()
+        lc_sel_lbad  = Signal()
         lc_sel_lcrd  = Signal()
         lc_sel_lcrd2 = Signal()
         lc_path_sel  = Signal(11)
@@ -1068,12 +1070,15 @@ class USB3LinkLayer(LiteXModule):
                 # Not on the U0 entry cycle (as the main stream: Advertisement values updated with it).
                 lc_path_ok.eq(u0 & ~u0_rise & ~pm_block & ~lrty_pending & ~lau_pending & ~lxu_pending),
                 lc_sel_lgood.eq(lc_path_ok & (lgood_seq != rx_seq)),
+                lc_sel_lbad.eq(lc_path_ok & ~lc_sel_lgood & lbad_pending & (lgood_seq == rx_seq)),
                 lc_sel_lcrd.eq(lc_path_ok & ~lbad_pending & ~lc_sel_lgood & (lcrd_pending != 0) &
                     (~rx_throttle | (lcrd_adv != 0))),
                 lc_sel_lcrd2.eq(lc_path_ok & ~lbad_pending & ~lc_sel_lgood & ~lc_sel_lcrd &
                     (lcrd2_pending != 0) & (~rx_throttle | (lcrd2_adv != 0)) & lcrd2_allowed),
                 If(lc_sel_lgood,
                     lc_path_sel.eq(LCMD_LGOOD | lgood_seq)
+                ).Elif(lc_sel_lbad,
+                    lc_path_sel.eq(LCMD_LBAD)
                 ).Elif(lc_sel_lcrd,
                     lc_path_sel.eq(LCMD_LCRD | lcrd_idx)
                 ).Else(
@@ -1082,7 +1087,7 @@ class USB3LinkLayer(LiteXModule):
             ]
             self.lc_fsm = lc_fsm = FSM(reset_state="IDLE")
             lc_fsm.act("IDLE",
-                If(lc_sel_lgood | lc_sel_lcrd | lc_sel_lcrd2,
+                If(lc_sel_lgood | lc_sel_lbad | lc_sel_lcrd | lc_sel_lcrd2,
                     lc_sent.eq(1),
                     NextValue(lc_path_word, Cat(lc_path_sel, crc5_lcpath.value,
                         lc_path_sel, crc5_lcpath.value)),
@@ -1212,6 +1217,7 @@ class USB3LinkLayer(LiteXModule):
             # Link Commands sent by the dedicated sender.
             If(lc_sent,
                 If(lc_sel_lgood, lgood_seq.eq((lgood_seq + 1) & seq_mask)),
+                If(lc_sel_lbad,  lbad_pending.eq(0)),
                 If(lc_sel_lcrd,  lcrd_idx.eq(lcrd_idx + 1),   If(lcrd_adv != 0,  lcrd_adv.eq(lcrd_adv - 1))),
                 If(lc_sel_lcrd2, lcrd2_idx.eq(lcrd2_idx + 1), If(lcrd2_adv != 0, lcrd2_adv.eq(lcrd2_adv - 1))),
             ),

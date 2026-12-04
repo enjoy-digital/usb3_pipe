@@ -350,7 +350,8 @@ class LinkCommandPacketsBuffer(LiteXModule):
                 main_cmd.eq((in_packet & in_command) | (valid & ~in_packet & first_command)),
                 side_start.eq(lc_sink.valid & lc_sink.first & ~side_busy & ~main_cmd & ~self.drop),
                 side_sel.eq(side_busy | side_start),
-                lc_sink.ready.eq(self.drop | (side_sel & commands.sink.ready & desc.sink.ready)),
+                lc_sink.ready.eq(self.drop | (~side_busy & ~lc_sink.first) |
+                    (side_sel & commands.sink.ready & desc.sink.ready)),
                 side_acc.eq(lc_sink.valid & ~self.drop & side_sel & commands.sink.ready &
                     desc.sink.ready),
                 lc_done.eq(side_acc & lc_sink.last),

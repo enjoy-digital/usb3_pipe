@@ -95,7 +95,7 @@ class LinkWordsCDC(LiteXModule):
     than the FIFO latency). The RX path has no back-pressure (received
     words at the line rate: the Link Layer reads its words at least at the received words rate).
 
-    sink_lc (link_words >= 2): a dedicated TX path for LGOOD/LCRD/LBAD Link Commands (sys, Gen 1
+    sink_lc (link_words >= 2, Gen 1 only PHY): a dedicated TX path for LGOOD/LCRD/LBAD Link Commands (sys, Gen 1
     words: data, ctrl; the 2 words of a Link Command: framing, then payload, last on the payload),
     through its own AsyncFIFO to the packets buffer (lc_sink). On sink a Link Command is behind the
     DPH + DPP words the Link Layer is sending: it is stored after the whole packet, and output after
@@ -103,7 +103,7 @@ class LinkWordsCDC(LiteXModule):
     sink_lc it is queued while the packet is still being stored, and output before it (or after the
     packet being output, at most one DPP time later).
 
-    hp_hold_cycles (link_words >= 2): a Header Packet received (SHP framing at the PIPE output) holds
+    hp_hold_cycles (with sink_lc): a Header Packet received (SHP framing at the PIPE output) holds
     the start of the next TX packet until its LGOOD_n is written to the packets buffer from sink_lc,
     at most hp_hold_cycles pipe_cd cycles (0: no hold). The LGOOD_n then goes before the packet:
     without the hold, a DPH + DPP starting while the LGOOD_n is on its way (Header Packet received
@@ -120,12 +120,15 @@ class LinkWordsCDC(LiteXModule):
     def __init__(self, pipe, pipe_cd, link_words=2, gen2=False, fifo_depth=32, rx_depth=None,
         hp_hold_cycles=96):
         # layout: Gen 1 words/TX words (pairs with link_words=4), ext_layout: Link Layer words.
+        # Dedicated Link Commands path (sink_lc) and Header Packet hold: Gen 1 only PHYs (the Link
+        # Layer of a Gen 2 capable PHY sends its Link Commands on sink).
+        with_lc_path = (link_words >= 2) and not gen2
         layout     = [("data", 32), ("ctrl", 4)] if link_words == 1 else gen2_link_layout()
         ext_layout = layout if link_words != 4 else gen2_link_layout(4)
         self.pipe_rx_sink   = pipe_rx_sink   = stream.Endpoint(layout) # i (pipe_cd).
         self.pipe_rx_source = pipe_rx_source = stream.Endpoint(layout) # o (pipe_cd).
         self.rx_throttle    = Signal()                                   # o
-        self.sink_lc        = None # i (sys): Link Commands words, link_words >= 2 (see above).
+        self.sink_lc        = None # i (sys): Link Commands words, Gen 1 only (see above).
 
         # # #
 
@@ -140,7 +143,7 @@ class LinkWordsCDC(LiteXModule):
             ]
         else:
             self.tx_packets = tx_packets = ClockDomainsRenamer(pipe_cd)(
-                LinkCommandPacketsBuffer(layout, with_lc_sink=True))
+                LinkCommandPacketsBuffer(layout, with_lc_sink=with_lc_path))
             to_words = ClockDomainsRenamer(pipe_cd)(PairsToWords())
             # Registered PIPE output (timings: framing aligner to the Logical Idle filter decoding).
             rx_pipe  = ClockDomainsRenamer(pipe_cd)(stream.Buffer([("data", 32), ("ctrl", 4)]))
@@ -175,7 +178,7 @@ class LinkWordsCDC(LiteXModule):
             pipe_sink = tx_packets.sink
 
             # Header Packet received: next TX packet held until its LGOOD_n is queued (see above).
-            if hp_hold_cycles:
+            if with_lc_path and hp_hold_cycles:
                 # SHP framing word, EPF first or last (symbols order of the RX words).
                 shp      = SHP.value | (SHP.value << 8) | (SHP.value << 16)
                 rx_data  = rx_pipe.source.data
@@ -210,7 +213,7 @@ class LinkWordsCDC(LiteXModule):
         self.sink = tx_sink # i (sys, ext_layout).
 
         # TX Link Commands: sys -> pipe_cd (registered FIFO writes), words pairs entries of one word.
-        if link_words >= 2:
+        if with_lc_path:
             lc_layout = [("data", 32), ("ctrl", 4)]
             self.tx_lc_buffer = tx_lc_buffer = Buffer(lc_layout, pipe_ready=True)
             self.tx_lc_cdc    = tx_lc_cdc    = ClockDomainsRenamer({"write": "sys", "read": pipe_cd})(

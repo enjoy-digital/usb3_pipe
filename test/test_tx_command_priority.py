@@ -319,3 +319,29 @@ class TestTXLinkCommandsSink(unittest.TestCase):
         # The command written before the drop (output stalled, not ready) is gone, the next one works.
         self.assertEqual(out[-1], command(0x80))
         self.assertNotIn(command(0), out[1:])
+
+    def test_orphan_entry_on_lc_sink_is_discarded(self):
+        # A payload entry without its framing entry (first cleared: the framing entry dropped by a
+        # drop ending between the two) is discarded, as on sink: the side input does not stall.
+        dut = LinkCommandPacketsBuffer(gen2_link_layout(), depth=128, with_lc_sink=True)
+        out = []
+
+        def writers():
+            data, ctrl, words = command(0)[1]
+            yield dut.lc_sink.valid.eq(1)
+            yield dut.lc_sink.data.eq(data)
+            yield dut.lc_sink.ctrl.eq(ctrl)
+            yield dut.lc_sink.words.eq(words)
+            yield dut.lc_sink.first.eq(0)
+            yield dut.lc_sink.last.eq(1)
+            yield
+            while not (yield dut.lc_sink.ready):
+                yield
+            yield dut.lc_sink.valid.eq(0)
+            yield from push(dut.lc_sink, command(0x80))
+
+        def reader():
+            out.extend((yield from collect(dut, 200)))
+
+        run_simulation(dut, [writers(), reader()])
+        self.assertEqual(out, [command(0x80)])
