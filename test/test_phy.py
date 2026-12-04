@@ -487,6 +487,20 @@ class TestPHYX2Core(unittest.TestCase):
         self.assertRegex(out, r"DEV\s*SSP entering DONE state \(x2: 0, gen2: 0\)")
         self.assertNotIn("DEV  Link Layer Recovery request", out)
 
+    def test_core_x2_dev_pipe_cd_recovery(self):
+        # Gen 1x2 with pipe_cd, Host directed to Recovery from U0 after the script: the lanes TS1
+        # seen by the Device LTSSM (sys) after its U0 exit (level resynchronized, not only the rising
+        # edge already taken in U0), both sides back to U0.
+        out = self.run_sim("core_x2_dev_pipe_cd_recovery", ["--dev-mode", "x2", "--dev-pipe-cd",
+            "--lanes-crossed", "--host-recovery"])
+        tail = "\n---- tail ----\n" + out[-4000:]
+        for side in ["HOST", r"DEV\s"]:
+            self.assertRegex(out, side + r"\s*entering Recovery\.Idle state", tail)
+            self.assertGreaterEqual(len(re.findall(side + r"\s*entering U0 state", out)), 2, tail)
+        after = out.split("HOST directed to Recovery", 1)[-1]
+        self.assertNotRegex(after, r"entering (eSS\.Inactive|Polling\.LFPS) state", tail)
+        self.assertNotIn("DEV  Link Layer Recovery request", out)
+
     def test_core_x2_crossed(self):
         # Gen 1x2 with a flipped USB Type-C plug (lanes swap).
         out = self.run_sim("core_x2_crossed", ["--dev-mode", "x2", "--lanes-crossed"])

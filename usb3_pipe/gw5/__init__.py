@@ -71,6 +71,11 @@ def gw5_usb3_csr_config(lane, rate="5G", refclk="100M", position="Q1", pll=None)
         csr_config = gw5_csr_overrides(csr_config, GW5AT15_Q0_QPLL0_OVERRIDES)
     return csr_config
 
+# Quad registers whose lane 0 and lane 1 values are merged by an OR (lanes enable bits, FPCS clock
+# root preload: bit fields per lane); any other quad register written with different values is an
+# error (a multi-bit field ORed would silently give a third value).
+GW5_X2_ORED_QUAD_REGISTERS = {"q1.cfg_quad_cmn", "q1.preload_fpcs_clock_root"}
+
 def gw5_csr_merge_lanes(csr_ln0, csr_ln1):
     """Q1 lanes 0 and 1 register configuration from the lane 0 and lane 1 configurations (same quad
     settings, generated from the same TOML with one lane enabled): the writes common to both kept in
@@ -103,6 +108,9 @@ def gw5_csr_merge_lanes(csr_ln0, csr_ln1):
             for m, other in enumerate(lb):
                 wb = parse(other)
                 if wb is not None and wb[0] == wa[0]:
+                    if wa[2] not in GW5_X2_ORED_QUAD_REGISTERS:
+                        raise ValueError(f"{wa[2]}: quad register with different lane 0/1 values "
+                            f"(0x{wa[1]:08x}, 0x{wb[1]:08x}), not in GW5_X2_ORED_QUAD_REGISTERS.")
                     la[n] = f"upar_write_driver(0x{wa[0]:06x},0x{wa[1] | wb[1]:08X}) # {wa[2]}"
                     del lb[m]
                     break
