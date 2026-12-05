@@ -525,8 +525,14 @@ class USB3PHY(LiteXModule):
         decode errors on ~75% of the cycles until a RX reset during the partner's transmission.
 
         A lane decoding errors on more than half of the cycles of a window (window cycles, RX not
-        idle, LTSSM in a state with continuous symbols: Polling.RxEQ to U0, Recovery) is
-        re-initialized (rx_reset for reset_cycles), then not monitored for holdoff (CDR lock).
+        idle, LTSSM in a training state with continuous symbols: Polling.RxEQ to Polling.Idle,
+        Recovery) is re-initialized (rx_reset for reset_cycles), then not monitored for holdoff (CDR
+        lock). Not in U0: a Warm Reset LFPS received in U0 decodes as errors and re-initialized the
+        lane ~1200 times per second, the Artix7 GTP decoding no errors for a while after each RX
+        reset, so that the Warm Reset (tResetDelay of LFPS with errors) was never detected (two
+        Acorn Minis, Gen 1x1: the Device stuck in U0); a single re-initialization per U0 entry left
+        lanes receiving badly (Device Recovery loops). A lane gone bad in U0 leads to Recovery anyway
+        (Gen 1x2 deskew lost, Link Layer errors), where the monitor runs.
         The SerDes decode errors are monitored (rx_decode_errors when the SerDes has it: not the
         transceiver specific errors, ex: GTR12 RX stalls), and its rx_errors held during the
         re-initialization and holdoff (rx_errors_hold). rx_errors_reinit: re-initialization pulses
@@ -536,7 +542,7 @@ class USB3PHY(LiteXModule):
         self.rx_errors_reinit = Signal(len(serdes)) # o: Re-initialization pulses (lanes logic).
         symbols_sys = Signal()
         self.comb += symbols_sys.eq(Reduce("OR", [ltssm.fsm.ongoing(state) for state in [
-            "Polling.RxEQ", "Polling.Active", "Polling.Configuration", "Polling.Idle", "U0",
+            "Polling.RxEQ", "Polling.Active", "Polling.Configuration", "Polling.Idle",
             "Recovery.Active", "Recovery.Configuration", "Recovery.Idle"]]))
         symbols = self.add_lanes_level(symbols_sys, "symbols")
         holdoff_cycles = max(1, int(holdoff*self.lanes_clk_freq)//timer_scale)

@@ -362,7 +362,11 @@ It also goes to Recovery on a run of SKP symbols of odd length on a lane (`RXSKP
 Ordered Set is 2 SKP symbols, so an odd run means a SKP symbol received with an error and kept by
 the SKP removal, or another symbol received as a SKP and removed. The lane is then one symbol off
 the other lane, and U0 has no COM word to show it.
-A lane that keeps decoding errors is re-initialized. Only its 8b/10b decode errors count
+A lane that keeps decoding errors during the training (Polling and Recovery) is re-initialized,
+but not in U0: a Warm Reset LFPS received in U0 decodes as errors, and on the Artix-7 GTP each
+re-initialization left the lane without errors for a while, so the Warm Reset was never detected.
+A lane that goes bad in U0 leads to Recovery anyway (deskew lost, link layer errors). Only its
+8b/10b decode errors count
 (`rx_decode_errors`): a GTR12 lane without RX words (`rx_stall`) would otherwise be
 re-initialized again and again. During a re-initialization and the holdoff after it, the lane
 reports RX errors (`rx_errors_hold`). A Warm Reset LFPS makes the lane decode errors continuously,

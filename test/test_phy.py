@@ -714,6 +714,28 @@ class TestPHYX2(unittest.TestCase):
         self.run_sim("x1_runtime", ["--dev-x2-disable", "--lanes-crossed", "--lanes-tx-inverted"],
             mode="x1", swap=True)
 
+    def test_phy_x2_x1_warm_reset_u0(self):
+        # Gen 1x1 negotiated (Device x2 disabled), then a Host Warm Reset in U0 with SerDes models
+        # decoding no errors for a while after each RX reset (as the Artix7 GTP receiving the Warm
+        # Reset LFPS, two Acorn Minis: Host x2-enable). The Device lanes RX errors monitor does not
+        # re-initialize its lane in U0: the Warm Reset is detected after tResetDelay, both sides
+        # train again to U0 and the PRBS run completes. Before: the lane re-initialized again and
+        # again, the Device stayed in U0 (no Warm Reset detected), simulation timeout.
+        name = "x1_warm_reset_u0"
+        cmd  = [sys.executable, str(ROOT / "sim.py"), "--lanes", "2", "--dev-x2-disable",
+            "--prbs-words", "1000000", "--host-warm-reset", "700000", "--rx-reset-quiet", "20000",
+            "--output-dir", str(get_output_dir(self, name))]
+        p    = subprocess.run(cmd, cwd=str(ROOT), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            text=True, timeout=1800)
+        out  = p.stdout or ""
+        tail = "\n---- tail ----\n" + out[-4000:]
+        self.assertEqual(p.returncode, 0, tail)
+        self.assertNotIn("Simulation timeout", out, tail)
+        self.assertIn("HOST WARM RESET REQUEST", out, tail)
+        self.assertRegex(out, r"DEV\s*entering WarmReset state", tail)
+        for side in ["HOST", r"DEV\s"]:
+            self.assertEqual(len(re.findall(side + r"\s*entering U0 state", out)), 2, tail)
+
     def test_phy_x2_fallback_ss(self):
         # Gen 1x1 SuperSpeed Device (no SCD): SuperSpeed fallback of the Host, Lane 0 only.
         self.run_sim("fallback_ss", ["--dev-mode", "ss"], mode="ss")
