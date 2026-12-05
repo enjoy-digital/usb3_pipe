@@ -174,6 +174,8 @@ Numbers are in cycles of the 133 MHz simulation clock unless stated.
 | `--lane-skp` | 4096 | Period of the extra SKPs on one lane (0: none, two lanes) |
 | `--lane-skp-error` | none | Two lanes: `CYCLES,DIR,LANE`, one SKP symbol error on host lane `LANE` (`h2d`, `d2h`) after U0 |
 | `--lane-slip` | none | `CYCLE,LANE[,...]`: 2 symbols dropped by host lane `LANE` at each cycle (two lanes, 0 ppm) |
+| `--host-warm-reset` | none | `CYCLE`: host directed Warm Reset at that cycle |
+| `--rx-reset-quiet` | 0 | Transceiver models decode no errors for this many cycles after a receive reset (as an Artix-7 GTP receiving a Warm Reset LFPS) |
 | `--gen2-capable` | off | Gen 2 advertised and negotiated in the SuperSpeedPlus polling |
 | `--gen2` | off | Training to U0 at Gen 2 on raw words (implies the previous option) |
 | `--gen2-data-width` | 40 | Gen 2 raw word width of the transceiver models (80 as the GTR12) |

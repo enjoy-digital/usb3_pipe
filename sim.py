@@ -81,7 +81,7 @@ class USB3SerDesModel(USB3SerDes):
     to the local sys clock domain.
     """
     def __init__(self, phy_dw=20, rx_word_shift=0, rx_clock_domain="sys", gen2_capable=False,
-        gen2_dw=None):
+        gen2_dw=None, rx_reset_quiet=0):
         assert phy_dw in [20, 40]
         assert (not gen2_capable) or (phy_dw == 40)
         gen2_dw = phy_dw if gen2_dw is None else gen2_dw
@@ -230,11 +230,33 @@ class USB3SerDesModel(USB3SerDes):
             self.comb += Case(rx_offset, {s: decoders[i].input.eq(rx_data_sr[10*(s+i):10*(s+i+1)])
                 for s in range(nwords + 1)})
 
-        # RX decode errors.
-        self.rx_error_monitor = RXErrorMonitor(decoders, clock_domain=rx_clock_domain)
+        # RX decode errors. rx_reset_quiet: no decode errors for rx_reset_quiet rx cycles after a RX
+        # reset (rx_reset), as the Artix7 GTP that decoded no errors for a while after each RX reset
+        # while receiving a Warm Reset LFPS (two Acorn Minis).
+        quiet = Signal()
+        if rx_reset_quiet:
+            rx_reset = Signal()
+            qcount   = Signal(max=rx_reset_quiet + 1)
+            self.specials += MultiReg(self.rx_reset, rx_reset, rx_clock_domain)
+            sync_rx += If(rx_reset,
+                qcount.eq(rx_reset_quiet)
+            ).Elif(qcount != 0,
+                qcount.eq(qcount - 1)
+            )
+            self.comb += quiet.eq(qcount != 0)
+        monitored = []
+        for decoder in decoders:
+            m = Record([("invalid", 1)])
+            self.comb += m.invalid.eq(decoder.invalid & ~quiet)
+            monitored.append(m)
+        self.rx_error_monitor = RXErrorMonitor(monitored, clock_domain=rx_clock_domain)
         self.gen2_rx_errors   = Signal() # i
-        self.comb += self.rx_errors.eq(Mux(self.rate_10g, self.gen2_rx_errors,
-            self.rx_error_monitor.errors))
+        self.comb += [
+            self.rx_errors.eq(Mux(self.rate_10g, self.gen2_rx_errors,
+                self.rx_error_monitor.errors) | self.rx_errors_hold),
+            self.rx_decode_errors.eq(Mux(self.rate_10g, self.gen2_rx_errors,
+                self.rx_error_monitor.errors)),
+        ]
 
     def connect(self, serdes):
         self.comb += [
@@ -354,7 +376,7 @@ class USB3PIPESim(SoCMini):
         host_burst_out=0, host_burst_len=64, host_burst_stream=0, dev_loopback_depth=512,
         host_lbad_test=False, host_burst_duplex=0, host_burst_duplex_skp=False,
         host_recovery_mid=False, host_recovery_cut=False, dev_link_ppm=None, lane_skp_error=None,
-        lane_slip=None):
+        lane_slip=None, host_warm_reset=None, rx_reset_quiet=0):
         assert lanes in [1, 2]
         assert (link_words == 1) or (lanes == 1)
         assert (not gen2) or ((lanes == 1) and gen2_capable)
@@ -431,7 +453,8 @@ class USB3PIPESim(SoCMini):
                 rx_word_shift   = lane1_word_shift if (name, lane) == ("dev", 1) else rx_word_shift,
                 rx_clock_domain = "rx",
                 gen2_capable    = gen2,
-                gen2_dw         = gen2_data_width)) for lane in range(lanes_n)]
+                gen2_dw         = gen2_data_width,
+                rx_reset_quiet  = rx_reset_quiet)) for lane in range(lanes_n)]
             pipe_cd = "usb3" if (dev_pipe_cd and name == "dev") else None
             if pipe_cd is not None:
                 renamer = ClockDomainsRenamer({"sys": ltssm_cds[name], "usb3": cds[name],
@@ -625,6 +648,14 @@ class USB3PIPESim(SoCMini):
                 self.add_lanes_status(phys[name], name, sync, timer)
         if lane_slip is not None:
             self.add_lane_slip(serdeses, cds, timer, lane_slip)
+
+        # Host directed Warm Reset (BH_PORT_RESET, as a host port reset) at host_warm_reset.
+        if host_warm_reset is not None:
+            assert ltssm_cds["host"] == "sys"
+            self.comb += phys["host"].ltssm.warm_reset_req.eq(
+                (timer >= host_warm_reset) & (timer < host_warm_reset + 16))
+            self.sync += If(timer == host_warm_reset,
+                Display("[%08d] HOST WARM RESET REQUEST", timer))
 
         # Simulation End.
         done   = Signal()
@@ -977,6 +1008,8 @@ def main():
     parser.add_argument("--gen2-data-width", default=None, type=int, help="Gen 2 raw words width of the SerDes models (default: 40, ex: 80 as GW5 GTR12 1:4 at 125MHz).")
     parser.add_argument("--dev-ss",        action="store_true", help="With --gen2-capable: SuperSpeed Device (not SuperSpeedPlus capable), SuperSpeed fallback of the Host.")
     parser.add_argument("--dev-no-u1u2",   action="store_true", help="Device USB3PHY without U1/U2 Link Power Management.")
+    parser.add_argument("--host-warm-reset", default=None, type=int, help="CYCLE: Host directed Warm Reset (port reset) at CYCLE.")
+    parser.add_argument("--rx-reset-quiet",  default=0,    type=int, help="SerDes models: no RX decode errors for CYCLES after a RX reset (as an Artix7 GTP receiving a Warm Reset LFPS).")
     parser.add_argument("--lane-slip",     default=None, help="--lanes 2, 0 ppm: CYCLE,LANE[,CYCLE,LANE...]: 2 Symbols dropped by the Host Lane LANE SerDes RX at each CYCLE (a 16-bit transceiver word lost).")
     parser.add_argument("--output-dir",    default="build/sim", help="Build directory.")
     args = parser.parse_args()
@@ -1036,7 +1069,9 @@ def main():
         dev_link_ppm          = args.dev_link_ppm,
         dev_loopback_depth    = int(args.dev_loopback_depth),
         host_lbad_test        = args.host_lbad_test,
-        lane_slip             = None if args.lane_slip is None else tuple(int(v) for v in args.lane_slip.split(",")))
+        lane_slip             = None if args.lane_slip is None else tuple(int(v) for v in args.lane_slip.split(",")),
+        host_warm_reset       = args.host_warm_reset,
+        rx_reset_quiet        = args.rx_reset_quiet)
     builder = Builder(soc, output_dir=args.output_dir)
     builder.build(sim_config=sim_config,
         # Compiler jobs limited to the CPUs (else one per generated file).
