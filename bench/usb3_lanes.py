@@ -14,8 +14,9 @@ role:
   ./bench/acorn.py --lanes 2 --role host   --with-jtagbone --output-dir build/acorn_x2_host   --build --load
   ./bench/acorn.py --lanes 2 --role device --with-jtagbone --output-dir build/acorn_x2_device --build --load
 
-Load the Device board last: a Device started alone times out to Compliance (no partner LFPS) and
-only leaves it on a Warm Reset (retrain the Host board then).
+Load the Host board first: a Device started alone keeps polling (Polling.LFPS timeouts and Rx.Detect)
+and trains when the Host comes up; a Device found in Compliance only leaves it on a Warm Reset
+(retrain the Host board then).
 
 Examples (one litex_server --jtag per board, ports 1234/1235):
   ./bench/usb3_lanes.py --port 1234 --csr-csv build/acorn_x2_host/csr.csv status
