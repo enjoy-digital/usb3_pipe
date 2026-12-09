@@ -11,7 +11,7 @@ from migen import *
 
 from litex.gen import *
 
-from usb3_pipe.common import COM, SKP, gen2_skp_lfsr_symbols
+from usb3_pipe.common import COM, SKP, SUB, gen2_skp_lfsr_symbols
 from usb3_pipe.scrambling import Scrambler, Descrambler
 from usb3_pipe.scrambling import GEN2_LFSR_SEED, gen2_lfsr_advance, Gen2Scrambler
 
@@ -264,6 +264,49 @@ class TestScrambling(unittest.TestCase):
         for lane in range(4):
             dut = Descrambler(reset=0xffff)
             run_simulation(dut, [generator(dut, lane), checker(dut)])
+
+    def test_descrambler_com_run_errors(self):
+        # The last COM Symbols of a TS2 received as K28.4 (Gen 1x2 Acorn Mini lane: COM COM K28.4
+        # K28.4 on the last TS2 before the Logical Idle): the LFSR initialized at the end of the COM
+        # run, the Logical Idle descrambles to zeros (it was 2 Symbols off, a Recovery loop). A
+        # K28.4 after a full 4 COM run (a TS body Symbol received with an error) still advances it.
+        from usb3_pipe.common import TS2
+        from test.common import ordered_set_words, words_to_symbols
+        ts2 = words_to_symbols(ordered_set_words(TS2))
+        cases = [("com2", [2, 3]), ("com3", [3]), ("com1", [1, 2, 3]), ("body", [4]), ("none", [])]
+        for name, errors in cases:
+            for offset in range(4):
+                with self.subTest(case=name, offset=offset):
+                    rng    = random.Random(offset)
+                    stream = [(rng.randrange(256), 0) for _ in range(offset)] + ts2*2 + [(0x00, 0)]*64
+                    stream += [(0x00, 0)]*((-len(stream)) % 4)
+                    wire   = ScramblerModel().process(stream)
+                    last   = offset + len(ts2)
+                    for e in errors:
+                        wire[last + e] = (SUB.value, 1)
+                    words  = symbols_to_words(wire)
+
+                    def generator(dut):
+                        for data, ctrl in words:
+                            yield dut.sink.valid.eq(1)
+                            yield dut.sink.data.eq(data)
+                            yield dut.sink.ctrl.eq(ctrl)
+                            yield
+                        yield dut.sink.valid.eq(0)
+
+                    def checker(dut):
+                        yield dut.source.ready.eq(1)
+                        dut.words = []
+                        while len(dut.words) < len(words):
+                            if (yield dut.source.valid):
+                                dut.words.append(((yield dut.source.data), (yield dut.source.ctrl)))
+                            yield
+
+                    dut = Descrambler(reset=0xffff, with_skp=False)
+                    run_simulation(dut, [generator(dut), checker(dut)])
+                    # The Logical Idle (after the last TS2): zeros.
+                    idle = words_to_symbols(dut.words)[last + len(ts2):]
+                    self.assertEqual(idle, [(0x00, 0)]*len(idle))
 
     def test_scrambler_descrambler_roundtrip(self):
         class DUT(LiteXModule):

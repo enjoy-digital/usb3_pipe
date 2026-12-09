@@ -14,7 +14,7 @@ from litex.gen import *
 
 from litex.soc.interconnect import stream
 
-from usb3_pipe.common import COM, SKP
+from usb3_pipe.common import COM, SKP, SUB
 
 # LFSR helpers (Appendix B) ------------------------------------------------------------------------
 
@@ -146,9 +146,16 @@ class Scrambler(LiteXModule):
 
     This module scrambles the TX data/ctrl stream. K codes shall not be scrambled, the LFSR does not
     advance on SKP and is initialized after COM (with_skp/with_com: see ScramblerUnit).
+
+    com_errors (RX): a K28.4 (decode error substitution) right after a COM, in a COM run of up to 4
+    Symbols, is taken as a COM for the LFSR initialization: the last COM Symbols of a TS1/TS2
+    received with errors (seen on a Gen 1x2 Acorn Mini lane: COM COM K28.4 K28.4 on the last TS2)
+    otherwise initialize the LFSR on the last intact COM and advance it on the K28.4 Symbols: the
+    descrambler stays 1-3 Symbols off until the next COM, none in U0 (the Logical Idle never
+    descrambled, the partner left U0 on its PENDING_HP_TIMER, Recovery loop).
     """
     def __init__(self, reset=lfsr_after_ts(LFSR_SEED_LANE0), seed=LFSR_SEED_LANE0, with_skp=True,
-        with_com=True):
+        with_com=True, com_errors=False):
         self.enable = Signal(reset=1)
         self.sink   =   sink = stream.Endpoint([("data", 32), ("ctrl", 4)])
         self.source = source = stream.Endpoint([("data", 32), ("ctrl", 4)])
@@ -162,10 +169,31 @@ class Scrambler(LiteXModule):
             with_com = with_com)
         self.comb += unit.ce.eq(sink.valid & sink.ready)
         self.comb += sink.connect(source)
+        is_k = lambda i, v: sink.ctrl[i] & (sink.data[8*i:8*(i+1)] == v.value)
+        if com_errors:
+            # COM run length (0-4) at the end of the previous word, then Symbol by Symbol.
+            run    = Signal(3)
+            run_in = run
+            for i in range(4):
+                com    = Signal()
+                run_i  = Signal(3)
+                self.comb += [
+                    com.eq(is_k(i, COM) | (is_k(i, SUB) & (run_in != 0) & (run_in < 4))),
+                    unit.com[i].eq(com),
+                    If(com,
+                        run_i.eq(Mux(run_in < 4, run_in + 1, 4))
+                    ).Else(
+                        run_i.eq(0)
+                    ),
+                ]
+                run_in = run_i
+            self.sync += If(unit.ce, run.eq(run_in))
+        else:
+            for i in range(4):
+                self.comb += unit.com[i].eq(is_k(i, COM))
         for i in range(4):
             self.comb += [
-                unit.skp[i].eq(sink.ctrl[i] & (sink.data[8*i:8*(i+1)] == SKP.value)),
-                unit.com[i].eq(sink.ctrl[i] & (sink.data[8*i:8*(i+1)] == COM.value)),
+                unit.skp[i].eq(is_k(i, SKP)),
                 If(~self.enable | sink.ctrl[i], # K codes shall not be scrambled.
                     source.data[8*i:8*(i+1)].eq(sink.data[8*i:8*(i+1)])
                 ).Else(
@@ -180,7 +208,7 @@ class Descrambler(LiteXModule):
 
     This module descrambles the RX data/ctrl stream. K codes shall not be scrambled. The descrambler
     automatically synchronizes itself to the incoming stream: the LFSR is initialized after each
-    received COM.
+    received COM (and after a K28.4 continuing a COM run: see Scrambler com_errors).
     """
     def __init__(self, reset=LFSR_SEED_LANE0, seed=LFSR_SEED_LANE0, with_skp=True):
         self.enable = Signal(reset=1)
@@ -189,7 +217,8 @@ class Descrambler(LiteXModule):
 
         # # #
 
-        self.scrambler = scrambler = Scrambler(reset=reset, seed=seed, with_skp=with_skp)
+        self.scrambler = scrambler = Scrambler(reset=reset, seed=seed, with_skp=with_skp,
+            com_errors=True)
         self.comb += scrambler.enable.eq(self.enable)
 
         # Descramble data

@@ -87,6 +87,14 @@ received symbol, including the Training Sequences before U0. Its LFSR is therefo
 synchronized with the partner's scrambler when the link enters U0; only its output to the link
 layer waits for `rx_ready`.
 
+The receiver can only resynchronize on a COM, and none is received in U0. The last COM symbols of a
+TS1/TS2 are sometimes received with errors, substituted by K28.4: the LFSR would then be reset on
+the last intact COM and advanced on the K28.4 symbols, and stay one to three symbols off for the
+whole of U0 (on the Acorn Mini Gen 1x2 bench the Logical Idle of one lane never descrambled, and
+the link looped through Recovery). The descrambler therefore treats a K28.4 that continues a COM
+run, up to four symbols, as a COM. A K28.4 after a full four-COM run (a TS body symbol received
+with an error) still advances the LFSR.
+
 Scrambling can be disabled for compliance testing: the Disable Scrambling bit of the TS2 received
 during training, or the `disable_scrambling` input of the PIPE. The bit is decoded in
 Polling.Idle and Recovery.Idle only.
