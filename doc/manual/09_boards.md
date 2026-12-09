@@ -143,8 +143,9 @@ With `--lanes 2`, the Mini runs Gen 1x2 (experimental): lane 0 on SFP-0 and lane
 in the same GTP quad and on its PLL. Two Minis linked by two SFP DAC cables (SFP-0 to SFP-0, SFP-1
 to SFP-1) test the link, one board with `--role host` and the other with `--role device`, with the
 PRBS stand-ins of the link layer. `bench/usb3_lanes.py` reads their status and counters through one
-`litex_server` per board. Load the device board last: started alone, it times out to Compliance and
-waits for a Warm Reset (retrain the host board then). With `--lanes-core`, the device board runs
+`litex_server` per board. Load the host board first: started alone, the device keeps polling and
+trains when the host comes up; a device found in Compliance waits for a Warm Reset (retrain the
+host board then). With `--lanes-core`, the device board runs
 the device core instead, for a Gen 1x2 USB host through a dual SFP to USB-C breakout. The Gen 1x2
 builds use a GTP transmit post-cursor of 6 and the full transmit swing: the SFP-1 transmit path was
 the weak one between two Minis, and some bitstream loads never trained at Gen 1x2 without the full

@@ -14,8 +14,9 @@ role:
   ./bench/acorn.py --lanes 2 --role host   --with-jtagbone --output-dir build/acorn_x2_host   --build --load
   ./bench/acorn.py --lanes 2 --role device --with-jtagbone --output-dir build/acorn_x2_device --build --load
 
-Load the Device board last: a Device started alone times out to Compliance (no partner LFPS) and
-only leaves it on a Warm Reset (retrain the Host board then).
+Load the Host board first: a Device started alone keeps polling (Polling.LFPS timeouts and Rx.Detect)
+and trains when the Host comes up; a Device found in Compliance only leaves it on a Warm Reset
+(retrain the Host board then).
 
 Examples (one litex_server --jtag per board, ports 1234/1235):
   ./bench/usb3_lanes.py --port 1234 --csr-csv build/acorn_x2_host/csr.csv status
@@ -82,7 +83,8 @@ class USB3LanesClient:
 # Run ----------------------------------------------------------------------------------------------
 
 def counters_delta(new, old):
-    return {k: v - old.get(k, 0) for k, v in new.items()}
+    """32-bit wrapping counters differences (one wrap at most between the two readings)."""
+    return {k: (v - old.get(k, 0)) % 2**32 for k, v in new.items()}
 
 def main():
     parser = argparse.ArgumentParser(description="USB3 Gen 1x2 link test client.")
@@ -120,12 +122,22 @@ def main():
     elif args.command == "prbs":
         # PRBS Link-Layer stand-ins: words/errors in U0 over --duration (both boards send and check).
         assert lanes.has("usb3_prbs_rx_errors"), "PRBS stand-ins not in this build (--lanes-core)."
-        start = lanes.prbs()
+        # Counters read every --period, differences accumulated: the 32-bit counters wrap in ~56s
+        # at Gen 1x2 (rx_words: 64-bit words at ~610 MB/s). The counters are the negotiated mode's
+        # (Gen 1x2 or Gen 1x1 checker): a period where x2 changed is not accumulated.
+        def sample():
+            return lanes.prbs(), lanes.reg("usb3_lanes_debug_status").read() & 0x1
+        last, last_x2 = sample()
+        delta = {k: 0 for k in last}
         t0    = time.time()
         while time.time() - t0 < args.duration:
             time.sleep(args.period)
-        delta = counters_delta(lanes.prbs(), start)
-        x2    = lanes.status()["x2"]
+            new, new_x2 = sample()
+            if new_x2 == last_x2:
+                for k, v in counters_delta(new, last).items():
+                    delta[k] += v
+            last, last_x2 = new, new_x2
+        x2    = last_x2
         delta["rx_MBps"] = round(delta["rx_words"]*(8 if x2 else 4)/(time.time() - t0)/1e6, 1)
         delta["x2"]      = x2
         print(json.dumps(delta))
