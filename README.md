@@ -14,7 +14,8 @@
 
 ![](doc/acorn_baseboard_sfp2usb_0.jpg)
 
-USB3-PIPE provides **USB 3.2 SuperSpeed (Gen 1x1, 5Gbps) and SuperSpeedPlus (Gen 2x1, 10Gbps) for
+USB3-PIPE provides **USB 3.2 SuperSpeed (Gen 1x1, 5Gbps) and SuperSpeedPlus (Gen 2x1, 10Gbps, and
+Gen 1x2, 2x5Gbps, experimental) for
 FPGAs without any external USB chip**: the FPGA transceivers are directly connected to the USB3
 connector, the PHY (USB3 PIPE + LTSSM) and a complete USB3 Device Core (Link/Protocol layers,
 endpoints, device classes) are implemented in the fabric, in Migen/LiteX.
@@ -42,6 +43,9 @@ disk (and DDR3 disk), composite camera + console.
 **PHY** (`usb3_pipe/`):
 - Gen 1x1 (5Gbps): LFPS, training sequences, 8b/10b, scrambling, SKP, alignment, polarity.
 - Gen 2x1 (10Gbps) on UltraScale+ GTY: SuperSpeedPlus Polling, 128b/132b, Gen 2 packet framing.
+- Gen 1x2 (2x5Gbps, `lanes=2`, experimental): two lanes in lockstep, lanes deskew and swap
+  (Configuration Lane detection), single lane fallback; validated board to board (not yet with a
+  USB host), see the [roadmap](doc/notes/gen2-x2-roadmap.md#gen-1x2-on-hardware).
 - LTSSM: Polling, U0, Recovery, U1-U3, Hot/Warm Reset, Compliance, Loopback.
 - Transceivers: Artix7 GTP, Kintex7 GTX, UltraScale+ GTY, Gowin GTR12, Lattice ECP5-5G DCU.
 - 32, 64 or 128-bit Link Layer interface (`link_words`); the PIPE can run in its own clock
@@ -49,7 +53,8 @@ disk (and DDR3 disk), composite camera + console.
 - Also generated as a standalone Verilog core (`usb3_pipe_gen`).
 
 **USB3 Device Core** (`usb3_core/`):
-- Link Layer: header flow control, retries, LMPs, timers, SuperSpeedPlus operation.
+- Link Layer: header flow control, retries, LMPs, timers, SuperSpeedPlus operation (Gen 2x1 and
+  Gen 1x2).
 - Protocol Layer, Control Endpoint (standard, class and vendor requests, Wishbone bridge).
 - Bulk IN/OUT endpoints with bursts, Isochronous IN endpoints.
 - U1/U2 Link Power Management (`with_lpm`), descriptors builder, debug traces.
@@ -110,6 +115,7 @@ Simulation (Verilator): Host model <-> SerDes models <-> Device PHY + USB3 Devic
 ```sh
 $ ./sim.py                         # Gen 1: link training, enumeration, Bulk transfers.
 $ ./sim.py --gen2 --link-words 2   # Gen 2x1 (10Gbps) with the 64-bit Link Layer.
+$ ./sim.py --lanes 2 --lanes-core  # Gen 1x2 (2x5Gbps, experimental): SuperSpeedPlus on two lanes.
 $ ./sim.py --help                  # Host model scenarios, pipe_cd, two lanes, VCD trace.
 ```
 
