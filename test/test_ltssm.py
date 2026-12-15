@@ -44,6 +44,38 @@ class TestLTSSM(LTSSMTestCase):
         dut = USB3LTSSM(sys_clk_freq=int(125e6), with_timers=False)
         run_simulation(dut, generator(dut))
 
+    def test_polarity_relearned_after_failed_recovery(self):
+        # A link lost in U0 (ex: unplugged) enters Recovery, then re-trains from Polling (here
+        # through a Warm Reset) with a new partner/orientation: inverted TS1 must still flip the RX
+        # polarity (the Recovery status was kept until U0 and blocked the polarity detection).
+        def generator(dut):
+            yield from self.drive_to_u0(dut)
+            self.assertEqual((yield dut.serdes_rx_polarity), 0)
+
+            # TS1 in U0 -> Recovery.
+            yield dut.lfps_rx_polling.eq(0)
+            yield dut.ts_rx_ts1.eq(1)
+            yield
+            yield dut.ts_rx_ts1.eq(0)
+            self.assertEqual((yield from self.wait_for(dut, dut.recovery)), True)
+
+            # Warm Reset from the partner -> Polling.
+            yield dut.lfps_rx_reset.eq(1)
+            for _ in range(8):
+                yield
+            yield dut.lfps_rx_reset.eq(0)
+            self.assertEqual((yield from self.wait_for(dut, dut.exit_to_rx_detect, timeout=1024)), True)
+            self.assertEqual((yield from self.wait_for(dut, dut.lfps_tx_polling, timeout=1 << 20)), True)
+            self.assertEqual((yield dut.recovery), 0)
+
+            # Re-train with inverted TS1.
+            yield from self.drive_to_u0(dut, inverted=True)
+            self.assertEqual((yield dut.serdes_rx_polarity), 1)
+            self.assertEqual((yield dut.u0), 1)
+
+        dut = USB3LTSSM(sys_clk_freq=int(125e6), with_timers=False)
+        run_simulation(dut, generator(dut))
+
     def test_u0_ignores_spurious_lfps_polling(self):
         def generator(dut):
             yield from self.drive_to_u0(dut)
