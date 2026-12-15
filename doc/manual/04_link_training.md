@@ -97,7 +97,9 @@ port to Loopback or Hot Reset.
 
 A receiver whose differential pair is swapped sees an inverted TS1: the D10.2 symbols become
 D21.5. The PHY detects both forms (`TS1`, `TS1_INV`), and the LTSSM inverts the receive polarity
-in Polling.Active when it sees the inverted one.
+in Polling.Active when it sees the inverted one. The polarity is kept from one training to the next
+and checked again in every Polling, also after a link lost in U0: a new partner, or a USB-C cable
+plugged in the other orientation, can swap the pair.
 
 ### In the code {#lt-ts-code}
 

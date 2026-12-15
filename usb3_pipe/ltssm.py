@@ -419,6 +419,9 @@ class USB3LTSSM(LiteXModule):
         # Entry State ------------------------------------------------------------------------------
         fsm.act("Polling.Entry",
             self.lfps_tx_idle.eq(1),
+            # New link training: a Recovery that did not end in U0 (ex: link lost, then Warm Reset
+            # or eSS.Inactive) is over.
+            NextValue(self.recovery,   0),
             NextValue(tx_lfps_count,  16),
             NextValue(rx_lfps_seen,    0),
             NextValue(rx_ts1_seen,     0),
@@ -509,8 +512,9 @@ class USB3LTSSM(LiteXModule):
                 # flips the polarity, normal TS1 evidence keeps the current one. On a re-train
                 # the previously negotiated polarity is exactly why TS1 decodes normally, so it
                 # must be kept (forcing it back to 0 makes every re-training miss TS2 and stall
-                # in Polling.Configuration until the next retry).
-                If(rx_ts1_inv_seen & ~self.recovery,
+                # in Polling.Configuration until the next retry). Also after a link lost in U0:
+                # the new partner/orientation (ex: flipped USB-C) can need the other polarity.
+                If(rx_ts1_inv_seen,
                     NextValue(self.serdes_rx_polarity, ~self.serdes_rx_polarity)
                 ),
                 NextValue(ts2_tx_after, rx_ts2_seen),
