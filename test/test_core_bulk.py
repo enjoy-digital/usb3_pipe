@@ -303,6 +303,7 @@ class EndpointHost:
         self.data      = []    # Received words.
         self.dphs      = 0     # DPHs received.
         self.dps       = []    # (seq, length).
+        self.dph_q     = []    # DPHs received, waiting for their DPP: (seq, length).
         self.errors    = []
         self.acks      = []    # (cycle, nump, seq).
         self.cycle     = 0
@@ -319,7 +320,7 @@ class EndpointHost:
     @passive
     def generator(self):
         ep   = self.ep
-        dphs = []
+        dphs = self.dph_q
         dpp  = []
         yield ep.tx_hp.ready.eq(1)
         yield ep.tx_dpp.ready.eq(1)
@@ -344,7 +345,7 @@ class EndpointHost:
                     self.wait_erdy = False
                     if self.pending:
                         self.request()
-            if (yield ep.tx_dpp.valid):
+            if (yield ep.tx_dpp.valid) and (yield ep.tx_dpp.ready):
                 dpp.append((yield ep.tx_dpp.data))
                 if (yield ep.tx_dpp.last):
                     seq, length = dphs.pop(0)
@@ -456,6 +457,83 @@ class TestCoreBulkINFlush(unittest.TestCase):
         self.assertEqual([(seq, length) for seq, length in host.dps],
             [(i, MAX_PACKET_SIZE if i % 2 == 0 else 4) for i in range(6)])
         self.assertEqual(host.data, sum(data, []))
+
+    def test_bulk_in_link_reset_dphs_dropped(self):
+        # DPHs sent and their DPPs not taken yet when a link reset happens: the Protocol Layer
+        # (reset) drops these DPHs and never requests their DPPs. Then the stream is restarted
+        # (flush, CLEAR_FEATURE(ENDPOINT_HALT)): the new host must receive the new packets only.
+        # Previously the DPP jobs of the dropped DPHs were kept: every later DPP was read from the
+        # slot of an earlier packet (found on hardware: old and lost packets at each stream start
+        # after a USB reset during a stream, until the next bitstream load).
+        n    = 4
+        dut  = USB3BulkIN(ept=1, max_burst=n)
+        host = EndpointHost(dut, n)
+        old  = [[0xa000_0000 | (p << 16) | i for i in range(MAX_PACKET_WORDS)] for p in range(2*n)]
+        new  = [0xb000_0000 | i for i in range(3*n*MAX_PACKET_WORDS)]
+        st   = {"stop_old": False, "new": False, "done": False}
+        def write(words, stop=lambda: False):
+            for w in words:
+                if stop():
+                    break
+                yield dut.sink.valid.eq(1)
+                yield dut.sink.data.eq(w)
+                yield dut.sink.be.eq(0b1111)
+                yield dut.sink.last.eq(0)
+                yield
+                while not (yield dut.sink.ready) and not stop():
+                    yield
+            yield dut.sink.valid.eq(0)
+        def writer():
+            for packet in old:
+                yield from write(packet, lambda: st["stop_old"])
+            while not st["new"]:
+                yield
+            yield from write(new, lambda: st["done"])
+        def pulse(*sigs):
+            for sig in sigs:
+                yield sig.eq(1)
+            yield
+            for sig in sigs:
+                yield sig.eq(0)
+            yield
+        def scenario():
+            for _ in range(4):
+                yield
+            yield dut.tx_dpp.ready.eq(0) # DPPs not taken.
+            host.request()
+            for _ in range(5000):
+                if host.dphs >= 2:
+                    break
+                yield
+            self.assertGreaterEqual(host.dphs, 2)
+            # Link reset: the DPHs and their DPPs are dropped. Old host gone, old stream stopped.
+            st["stop_old"] = True
+            host.acks.clear()
+            host.dph_q.clear() # DPHs dropped by the link reset: never followed by their DPP.
+            host.pending = False
+            host.window  = 0
+            yield from pulse(dut.link_reset, dut.reset_seq)
+            for _ in range(100):
+                yield
+            # Stream restart: flush, CLEAR_FEATURE(ENDPOINT_HALT), new host, new data.
+            yield from pulse(dut.flush)
+            for _ in range(50):
+                yield
+            yield from pulse(dut.reset_seq)
+            yield dut.tx_dpp.ready.eq(1)
+            host.seq  = 0
+            host.data = []
+            st["new"] = True
+            for _ in range(30000):
+                if not host.pending:
+                    host.request()
+                if len(host.data) >= len(new):
+                    break
+                yield
+            st["done"] = True
+        run_simulation(dut, [scenario(), writer(), host.generator()])
+        self.assertEqual(host.data[:len(new)], new,
+            "first words {}".format([hex(w) for w in host.data[:2]]))
 
     def test_bulk_in_flush_buffered(self):
         self.flush_test(sent=0)

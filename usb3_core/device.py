@@ -107,6 +107,7 @@ class USB3DeviceCore(LiteXModule):
             self.add_module(name=f"ep{ep.ept}_{['out', 'in'][ep.direction]}", module=ep)
             set_interface = [ep0.set_interface & (ep0.interface == n)
                 for n in sorted(ep_interfaces.get((ep.ept, ep.direction), []))]
+            self.comb += ep.link_reset.eq(link.reset)
             self.comb += ep.reset_seq.eq(link.reset | ep0.reset_seqs |
                 (ep0.clear_halt & (ep0.clear_ept == ep.ept) & (ep0.clear_dir == ep.direction)) |
                 Reduce("OR", set_interface + [0]))
