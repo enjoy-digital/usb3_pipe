@@ -225,12 +225,13 @@ class USB3BulkIN(USB3Endpoint):
                 fc_data.eq(0),
                 erdy_pending.eq(1),
             ),
-            If(ack,
+            # ACK TP for a Sequence Number outside of the packets sent (stale, ex: around a stream
+            # stop and restart): ignored. Taken (a Retry moved the send pointer to it), the
+            # pointers passed the written packets: slots freed while their DPPs were sent.
+            If(ack & (acked <= inflight),
                 # Acknowledged packets: free slots.
-                If(acked <= inflight,
-                    ack_ptr.eq(acked_ptr),
-                    ack_seq.eq(h.tp_seq),
-                ),
+                ack_ptr.eq(acked_ptr),
+                ack_seq.eq(h.tp_seq),
                 If(h.retry,
                     # Retry: resend from the requested packet (re-requested: flow control exited).
                     snd_ptr.eq(acked_ptr),
