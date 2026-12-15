@@ -308,8 +308,9 @@ class EndpointHost:
         self.acks      = []    # (cycle, nump, seq).
         self.cycle     = 0
 
-    def ack_dw1(self, nump, seq):
-        return TP_SUB_ACK | (1 << 7) | (self.ep.ept << 8) | (nump << 16) | ((seq % 32) << 21)
+    def ack_dw1(self, nump, seq, retry=0):
+        return (TP_SUB_ACK | (retry << 6) | (1 << 7) | (self.ep.ept << 8) | (nump << 16) |
+            ((seq % 32) << 21))
 
     def request(self):
         self.pending = True
@@ -327,9 +328,9 @@ class EndpointHost:
         while True:
             strobe = len(self.acks) > 0 and self.acks[0][0] <= self.cycle
             if strobe:
-                _, nump, seq = self.acks.pop(0)
+                _, nump, seq, *retry = self.acks.pop(0)
                 yield ep.hdr_dw0.eq(TYPE_TP)
-                yield ep.hdr_dw1.eq(self.ack_dw1(nump, seq))
+                yield ep.hdr_dw1.eq(self.ack_dw1(nump, seq, *retry))
             yield ep.hdr_strobe.eq(strobe)
             yield
             self.cycle += 1
@@ -534,6 +535,50 @@ class TestCoreBulkINFlush(unittest.TestCase):
         run_simulation(dut, [scenario(), writer(), host.generator()])
         self.assertEqual(host.data[:len(new)], new,
             "first words {}".format([hex(w) for w in host.data[:2]]))
+
+    def test_bulk_in_retry_out_of_window(self):
+        # ACK TP with Retry for a Sequence Number not sent (stale, ex: around a stream stop and
+        # restart) received while streaming: ignored, the stream continues in order. Previously
+        # the send pointer jumped to it (past the written packets), the acknowledge pointer followed
+        # with the next ACK TPs: slots counted free while their DPPs were sent, DPP lengths not
+        # matching their DPH (found on hardware: babble on the Bulk IN at the start of the RX
+        # streams, then the host reset the device).
+        n     = 4
+        dut   = USB3BulkIN(ept=1, max_burst=n)
+        host  = EndpointHost(dut, n)
+        words = [0xc000_0000 | i for i in range(8*n*MAX_PACKET_WORDS)]
+        st    = {"done": False}
+        def writer():
+            for w in words:
+                if st["done"]:
+                    break
+                yield dut.sink.valid.eq(1)
+                yield dut.sink.data.eq(w)
+                yield dut.sink.be.eq(0b1111)
+                yield dut.sink.last.eq(0)
+                yield
+                while not (yield dut.sink.ready) and not st["done"]:
+                    yield
+            yield dut.sink.valid.eq(0)
+        def scenario():
+            for _ in range(4):
+                yield
+            injected = False
+            for _ in range(60000):
+                if not host.pending:
+                    host.request()
+                if not injected and host.seq >= 6:
+                    host.acks.insert(0, (host.cycle, n, host.seq + 20, 1))
+                    injected = True
+                if len(host.data) >= len(words) - n*MAX_PACKET_WORDS:
+                    break
+                yield
+            self.assertTrue(injected)
+            st["done"] = True
+        run_simulation(dut, [scenario(), writer(), host.generator()])
+        self.assertEqual(host.errors, [])
+        self.assertGreaterEqual(len(host.data), len(words) - n*MAX_PACKET_WORDS)
+        self.assertEqual(host.data, words[:len(host.data)])
 
     def test_bulk_in_flush_buffered(self):
         self.flush_test(sent=0)
