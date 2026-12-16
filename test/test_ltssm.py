@@ -44,6 +44,46 @@ class TestLTSSM(LTSSMTestCase):
         dut = USB3LTSSM(sys_clk_freq=int(125e6), with_timers=False)
         run_simulation(dut, generator(dut))
 
+    def test_polling_keeps_rx_align(self):
+        # The TS1/TS2 receiving Polling states keep the SerDes alignment re-acquisition enabled: a
+        # symbol alignment lost or not acquired in Polling.RxEQ is re-acquired on the TS1/TS2
+        # instead of failing the training attempt at the 12ms timeout.
+        def generator(dut):
+            yield dut.lfps_tx_count.eq(20)
+            yield dut.lfps_rx_polling.eq(1)
+            yield
+            yield dut.lfps_tx_count.eq(24)
+            yield
+
+            # Polling.RxEQ.
+            self.assertEqual((yield from self.wait_for(dut, dut.ts_tx_tseq)), True)
+            self.assertEqual((yield dut.serdes_rx_align), 1)
+            yield dut.ts_tx_done.eq(1)
+            yield
+            yield dut.ts_tx_done.eq(0)
+
+            # Polling.Active: TS1 sent, no TS1 received yet.
+            self.assertEqual((yield from self.wait_for(dut, dut.ts_tx_ts1)), True)
+            for _ in range(8):
+                self.assertEqual((yield dut.serdes_rx_align), 1)
+                yield
+            yield dut.ts_rx_ts1.eq(1)
+            yield
+            yield dut.ts_rx_ts1.eq(0)
+            yield
+            yield dut.ts_tx_done.eq(1)
+            yield
+            yield dut.ts_tx_done.eq(0)
+
+            # Polling.Configuration: TS2 sent, no TS2 received yet.
+            self.assertEqual((yield from self.wait_for(dut, dut.ts_tx_ts2)), True)
+            for _ in range(8):
+                self.assertEqual((yield dut.serdes_rx_align), 1)
+                yield
+
+        dut = USB3LTSSM(sys_clk_freq=int(125e6), with_timers=False)
+        run_simulation(dut, generator(dut))
+
     def test_polarity_relearned_after_failed_recovery(self):
         # A link lost in U0 (ex: unplugged) enters Recovery, then re-trains from Polling (here
         # through a Warm Reset) with a new partner/orientation: inverted TS1 must still flip the RX

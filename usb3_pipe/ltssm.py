@@ -493,6 +493,10 @@ class USB3LTSSM(LiteXModule):
         # Active State (7.5.4.5) -------------------------------------------------------------------
         fsm.act("Polling.Active",
             t_active.wait.eq(with_timers),
+            self.serdes_rx_align.eq(1), # Keep alignment re-acquisition on the incoming TS1s (as in
+                                        # Recovery.Active): a symbol alignment lost or not acquired
+                                        # in Polling.RxEQ (ex: just after a plug) would otherwise
+                                        # last until the 12ms timeout, at each training attempt.
             self.ts_tx_enable.eq(1),
             self.ts_tx_ts1.eq(1),
 
@@ -525,6 +529,7 @@ class USB3LTSSM(LiteXModule):
         # Configuration State (7.5.4.6) ------------------------------------------------------------
         fsm.act("Polling.Configuration",
             t_polling_config.wait.eq(with_timers),
+            self.serdes_rx_align.eq(1), # Keep alignment re-acquisition during the TS2 exchange.
             self.ts_tx_enable.eq(1),
             self.ts_tx_ts2.eq(1),
             NextValue(rx_ts2_seen, rx_ts2_seen | self.ts_rx_ts2),
