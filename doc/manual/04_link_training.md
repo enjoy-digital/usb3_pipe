@@ -130,7 +130,9 @@ The list below gives what each substate does and when it leaves.
 - **Polling.RxEQ**: the PHY sends 65536 TSEQ while the receiver aligns on the words of the
   partner. The partner sends TSEQ too.
 - **Polling.Active**: the PHY sends TS1 until it has received 8 consecutive TS1 or TS2, then
-  finishes its burst of 16. An inverted TS1 flips the receive polarity here.
+  finishes its burst of 16. An inverted TS1 flips the receive polarity here. The receiver keeps
+  aligning on the TS1 and TS2, here and in Polling.Configuration: an alignment missed in
+  Polling.RxEQ, for example just after a plug, does not fail the attempt.
 - **Polling.Configuration**: the PHY sends TS2 until it has received 8 consecutive TS2 and sent 16
   TS2 after the first one.
 - **Polling.Idle**: the PHY sends Idle symbols, scrambled zeros, and runs the Idle handshake:
