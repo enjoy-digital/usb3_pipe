@@ -5,8 +5,11 @@
 # SPDX-License-Identifier: BSD-2-Clause
 
 """Host model <-> Device (USB3PHY + USB3 Device Core) Verilator simulation (sim.py): link training,
-link initialization, enumeration control transfers and Bulk transfers, as with an xHCI host."""
+link initialization, enumeration control transfers and Bulk transfers, as with an xHCI host.
+Host Link Layer (USB3LinkLayer role="host") <-> Device through both PHYs: port configuration, SETUP
+DP."""
 
+import re
 import sys
 import unittest
 import subprocess
@@ -15,6 +18,7 @@ from pathlib import Path
 
 import pytest
 
+from usb3_core.common      import *
 from usb3_core.host_model  import *
 from usb3_core.descriptors import bulk_descriptors
 
@@ -91,6 +95,39 @@ class TestSimHost(unittest.TestCase):
             self.assertEqual(lcs[0] & ~0x7, LGOOD(0))
             packets = sections[f"get_device_descriptor_after_u{n}"]
             self.assertEqual(dpps(packets), [bulk_descriptors().device()])
+
+class TestSimHostLink(unittest.TestCase):
+    def test_port_configuration_and_setup(self):
+        # Link Layer of the USB3 Core as a Downstream Port on the Host PHY: port configured, SETUP
+        # DP of a GET_DESCRIPTOR acknowledged by the Device, then idle link (LDN/LUP), without
+        # LBAD/retry/Recovery.
+        cmd = [sys.executable, str(ROOT / "sim.py"), "--host-link",
+            "--output-dir", str(get_output_dir(self))]
+        p = subprocess.run(cmd, cwd=str(ROOT), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            text=True, timeout=600)
+        out = p.stdout or ""
+        self.assertEqual(p.returncode, 0, out[-4000:])
+        self.assertIn("HOST script done", out, out[-4000:])
+        self.assertIn("HOST_LINK port configured", out)
+        self.assertNotIn("HOST_LINK port config error", out)
+        # ACK TP of the SETUP DP: address 0, EP0 (OUT), Sequence Number 1, no Retry.
+        hps = [[int(dw, 16) for dw in m] for m in
+            re.findall(r"HOST_LINK rx_hp (\w+) (\w+) (\w+)", out)]
+        self.assertEqual(len(hps), 1, hps)
+        dw0, dw1, _ = hps[0]
+        self.assertEqual(dw0, TYPE_TP)
+        self.assertEqual(dw1 & 0xf, TP_SUB_ACK)
+        self.assertEqual((dw1 >> 6) & 0x3f, 0)   # Retry (bit 6), Direction (bit 7), EP number.
+        self.assertEqual((dw1 >> 21) & 0x1f, 1)  # Sequence Number.
+        # Link Commands: LDN sent, LUP received (keep-alives), no LBAD/LRTY.
+        lcs = {name: [int(lc, 16) for lc in re.findall(rf"HOST_LINK {name}_lc (\w+)", out)]
+            for name in ["tx", "rx"]}
+        for name, sent, unexpected in [("tx", LCMD_LDN, LCMD_LUP), ("rx", LCMD_LUP, LCMD_LDN)]:
+            self.assertIn(sent, lcs[name])
+            for lc in [unexpected, LCMD_LBAD, LCMD_LRTY]:
+                self.assertNotIn(lc, lcs[name])
+        self.assertRegex(out, r"HOST_LINK lbad +0 retry +0 recovery +0\n")
+        self.assertEqual(out.count("HOST entering U0 state"), 1)
 
 if __name__ == "__main__":
     unittest.main()
