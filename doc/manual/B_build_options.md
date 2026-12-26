@@ -147,6 +147,7 @@ Numbers are in cycles of the 133 MHz simulation clock unless stated.
 | `--no-host-skp` | off | No SKP Ordered Sets from the host model |
 | `--host-latency` | 256 | Host delay before the Data stage requests |
 | `--host-status-gap` | 64 | Host gap between the Data stage ACK and the Status stage |
+| `--host-link` | off | Host role of the link layer instead of the host model: port configuration, then one SETUP |
 | `--host-pm` | off | Host U1 and U2 requests after the enumeration |
 | `--host-lpm` | off | Device core with LPM, host U1 and U2 entries and exits |
 | `--host-itp` | off | Host isochronous timestamp packets between the transfers |

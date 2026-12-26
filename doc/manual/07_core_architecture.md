@@ -18,7 +18,7 @@ protocol concepts are explained in [USB 3 in a nutshell](#usb3-primer).
 | Item | Value |
 |--------------------------|-----------------------------------------------------------------|
 | Speeds | Gen 1x1 (5 Gbps, SuperSpeed), Gen 2x1 (10 Gbps, SuperSpeedPlus) |
-| Role | Device (upstream port), one configuration |
+| Role | Device (upstream port), one configuration; the link layer alone also has a host role |
 | Clock | The `sys` clock domain: 125 MHz, or 62.5 MHz or 83.33 MHz with 64-bit words on slower fabrics |
 | Link layer words | 32-bit (default), 64-bit or 128-bit (PHY `link_words` of 1, 2 or 4) |
 | Endpoints | Control (EP0), Bulk IN, Bulk OUT, Isochronous IN |
@@ -431,6 +431,36 @@ DPHs carry the transfer type of their endpoint, taken from the endpoint list.
 At Gen 2, the framer sends a DPH only once its payload is ready, so the pending header timer is
 extended by the time to buffer one 1024-byte payload.
 
+### Host role {#core-link-host}
+
+The link layer can also play the other end of the cable, the downstream port of a host
+(`role="host"`, SuperSpeed only). Framing, flow control and retries are the same on both ends. The
+role changes what the port says about itself and which requests it obeys:
+
+| Subject | Device role | Host role |
+|--------------------|--------------------------------|--------------------------------------------|
+| Keep-alive | LUP | LDN |
+| Port Capability LMP | Upstream port | Downstream port |
+| Port Configuration LMP | Answered | Sent once the device has sent its capability |
+| LGO_U3 | Accepted with LAU | Rejected with LXU |
+| U2 timeout and Set Link Function LMPs | Applied | Ignored |
+
+The host and the device have 20 µs from the U0 entry to agree on the port configuration
+(`tPortConfiguration`). The link layer reports the outcome on two outputs. `port_configured` rises
+when the device accepts the configuration. `port_config_error` rises when the device refuses it,
+cannot be an upstream port at 5 Gbps, or does not answer in time.
+
+The configuration survives Recovery and Hot Reset, as USB 3.2 section 7.5.12.2 requires. It is lost
+with the link: `port_configured` falls when the device is unplugged or the port sends a Warm Reset.
+The error clears on a new training from Polling or on a Hot Reset, which gives the exchange another
+try.
+
+After a Hot Reset, a configured device may stay silent or announce its capability again. A silent
+device stays configured. A device that starts the exchange again has 20 µs to complete it.
+
+A third output, `port_state`, gives the port logic of a host the state of the LTSSM. The protocol
+layer and the endpoints of the core remain device only: a host has to bring its own.
+
 ### Power management {#core-link-pm}
 
 The host asks for a low-power link state with the LGO_U1, LGO_U2 or LGO_U3 link commands (see
@@ -515,6 +545,8 @@ The table below lists every module of `usb3_core/`.
 - No endpoint halt: SET_FEATURE(ENDPOINT_HALT) is accepted without effect.
 - U1 and U2 entry is host-initiated only, and validated in simulation only. U3 entry and exit
   (Linux autosuspend and resume) are validated on hardware.
+- The host role of the link layer is validated in simulation only. It does not start U1, U2 or U3
+  itself, and a port configuration error does not move the LTSSM to eSS.Inactive.
 - No function remote wakeup, no Latency Tolerance Messaging (LTM), no Precision Time Measurement
   (PTM).
 

@@ -11,7 +11,8 @@
 Two USB3PHYs connected through SerDes models (USB3SerDesModel: 8b/10b, LFPS, polarity, RX word
 shift, ppm offset/SSC, SKP insertion):
 - Host: scripted Link/Protocol Layer model (usb3_core.host_model: link initialization,
-  enumeration, Bulk transfers).
+  enumeration, Bulk transfers), or the Link Layer of the USB3 Core as a Downstream Port
+  (--host-link: port configuration, SETUP DP acknowledged by the Device).
 - Device: USB3 Device Core with a Bulk loopback (--no-core: PRBS Link-Layer stand-ins on both
   sides).
 
@@ -50,7 +51,9 @@ from usb3_pipe.serdes   import USB3SerDes
 from usb3_pipe.prbs     import PRBSPacketGenerator, PRBSPacketChecker
 from usb3_core.host_model import USB3HostModel, enumeration_script, pm_flag
 from usb3_core.host_model import PM_REQ_U1, PM_REQ_U2, PM_LAU, PM_EXIT_U1, PM_EXIT_U2, PM_RECOVERY
-from usb3_core.common      import endpoint_layout
+from usb3_core.host_model import setup_packet
+from usb3_core.common      import endpoint_layout, dph_dw1, TYPE_DP, TYPE_TP, TP_SUB_ACK
+from usb3_core.link        import USB3LinkLayer
 from usb3_core.device      import USB3DeviceCore
 from usb3_core.bulk        import USB3BulkIN, USB3BulkOUT
 from usb3_core.descriptors import bulk_descriptors
@@ -301,6 +304,101 @@ class NCOClockGenerator(LiteXModule):
             cd.rst.eq(ResetSignal("sys")),
         ]
 
+# USB3 Host Link Test ------------------------------------------------------------------------------
+
+class USB3HostLinkTest(LiteXModule):
+    """Protocol Layer stand-in of the Host Link Layer (USB3LinkLayer role="host"): once the port is
+    configured, SETUP DP of a GET_DESCRIPTOR(Device) sent to EP0 (address 0), done when the Device
+    has acknowledged it (ACK TP) and the link was then idle for idle_cycles (LDN/LUP)."""
+    def __init__(self, link, idle_cycles, timeout=2**16):
+        self.enable = Signal() # i: U0, restarted when deasserted.
+        self.done   = Signal() # o
+        self.error  = Signal() # o: Port configuration error or timeout.
+
+        # # #
+
+        setup = int.from_bytes(bytes(setup_packet(0x80, 0x06, 0x0100, 0, 18)), "little")
+        count = Signal() # 32-bit words: second word of the SETUP DPP.
+        self.timer      = timer      = WaitTimer(timeout)
+        self.idle_timer = idle_timer = WaitTimer(idle_cycles)
+        self.comb += link.rx_hp.ready.eq(1)
+        ack = Signal()
+        self.comb += ack.eq(link.rx_hp.valid & (link.rx_hp.dw0[0:5] == TYPE_TP) &
+            (link.rx_hp.dw1[0:4] == TP_SUB_ACK) & (link.rx_hp.dw1[8:12] == 0))
+        self.fsm = fsm = ResetInserter()(FSM(reset_state="CONFIG"))
+        self.comb += [
+            fsm.reset.eq(~self.enable & ~self.done & ~self.error),
+            timer.wait.eq(self.enable & ~self.done & ~fsm.ongoing("IDLE")),
+        ]
+        fsm.act("CONFIG",
+            If(link.port_config_error | timer.done,
+                NextState("ERROR")
+            ).Elif(link.port_configured & link.ready,
+                NextState("SETUP")
+            )
+        )
+        fsm.act("SETUP",
+            link.tx_hp.valid.eq(1),
+            link.tx_hp.dw0.eq(TYPE_DP),
+            link.tx_hp.dw1.eq(dph_dw1(seq=0, ept=0, direction=0, length=8, setup=1)),
+            link.tx_hp.dpp.eq(1),
+            NextValue(count, 0),
+            If(link.tx_hp.ready, NextState("DPP"))
+        )
+        fsm.act("DPP",
+            link.tx_dpp.valid.eq(1),
+            link.tx_dpp.first.eq(count == 0),
+            [
+                link.tx_dpp.data.eq(Mux(count, setup >> 32, setup & 0xffffffff)),
+                link.tx_dpp.bytes.eq(4),
+                link.tx_dpp.last.eq(count),
+            ] if link.data_width == 32 else [
+                link.tx_dpp.data.eq(setup),
+                link.tx_dpp.bytes.eq(8),
+                link.tx_dpp.last.eq(1),
+            ],
+            If(link.tx_dpp.ready,
+                NextValue(count, 1),
+                If(link.tx_dpp.last, NextState("ACK"))
+            )
+        )
+        fsm.act("ACK",
+            If(ack,
+                NextState("IDLE")
+            ).Elif(timer.done,
+                NextState("ERROR")
+            )
+        )
+        fsm.act("IDLE",
+            idle_timer.wait.eq(1),
+            If(idle_timer.done, NextState("DONE"))
+        )
+        fsm.act("DONE",  self.done.eq(1))
+        fsm.act("ERROR", self.error.eq(1))
+
+        # Logs: port configuration, received Header Packets, sent/received Link Commands.
+        configured_d = Signal()
+        error_d      = Signal()
+        done_d       = Signal()
+        self.sync += [
+            configured_d.eq(link.port_configured),
+            error_d.eq(link.port_config_error),
+            done_d.eq(self.done),
+            If(link.port_configured   & ~configured_d, Display("HOST_LINK port configured")),
+            If(link.port_config_error & ~error_d,      Display("HOST_LINK port config error")),
+            If(link.rx_hp.valid,
+                Display("HOST_LINK rx_hp %08x %08x %08x",
+                    link.rx_hp.dw0, link.rx_hp.dw1, link.rx_hp.dw2)),
+            If(self.done & ~done_d,
+                Display("HOST_LINK lbad %d retry %d recovery %d",
+                    link.rx_lbad, link.tx_retry, link.recovery_req)),
+        ]
+        for name, valid, info in [("tx", link.dbg_tx_lc, link.dbg_tx_lc_sel),
+                                  ("rx", link.dbg_rx_lc, link.dbg_rx_lc_info)]:
+            lc_info = Signal(11)
+            self.comb += lc_info.eq(info)
+            self.sync += If(self.enable & valid, Display(f"HOST_LINK {name}_lc %03x", lc_info))
+
 # USB3PIPESim --------------------------------------------------------------------------------------
 
 class USB3PIPESim(SoCMini):
@@ -313,6 +411,10 @@ class USB3PIPESim(SoCMini):
     - host_skp:      SKP Ordered Sets inserted by the Host between packets (with_core).
     - host_latency:  Host latency (cycles) between the SETUP ACK and the Data stage request.
     - host_status_gap: Host gap (cycles) between the Data stage ACK TP and the STATUS TP.
+    - host_link:     Host Link Layer of the USB3 Core (USB3LinkLayer role="host") on the Host PHY
+                     instead of the scripted model (with_core, Gen 1x1): port configuration, then a
+                     SETUP DP acknowledged by the Device (USB3HostLinkTest). link_words also applies
+                     to the Host.
     - host_pm:       Host LGO_U1/LGO_U2 requests after the enumeration (with_core).
     - host_lpm:      Device Core with LPM, Host U1/U2 entries/exits after the enumeration
                      (with_core).
@@ -376,8 +478,9 @@ class USB3PIPESim(SoCMini):
         host_burst_out=0, host_burst_len=64, host_burst_stream=0, dev_loopback_depth=512,
         host_lbad_test=False, host_burst_duplex=0, host_burst_duplex_skp=False,
         host_recovery_mid=False, host_recovery_cut=False, dev_link_ppm=None, lane_skp_error=None,
-        lane_slip=None, host_warm_reset=None, rx_reset_quiet=0):
+        lane_slip=None, host_warm_reset=None, rx_reset_quiet=0, host_link=False):
         assert lanes in [1, 2]
+        assert (not host_link) or (with_core and (lanes == 1) and (not gen2_capable))
         assert (link_words == 1) or (lanes == 1)
         assert (not gen2) or ((lanes == 1) and gen2_capable)
         assert dev_mode in ["x2", "x1", "ss"]
@@ -469,7 +572,7 @@ class USB3PIPESim(SoCMini):
                 lanes                = lanes_n,
                 x2_capable           = not ((name == "dev") and (dev_mode == "x1")),
                 gen2_capable         = gen2_capable and not (dev_ss and name == "dev"),
-                link_words           = link_words if name == "dev" else 1,
+                link_words           = link_words if (name == "dev") or host_link else 1,
                 pipe_cd              = pipe_cd,
                 pipe_clk_freq        = sys_clk_freq,
                 with_u1u2            = dev_u1u2 or (name == "host")))
@@ -497,7 +600,16 @@ class USB3PIPESim(SoCMini):
                 else:
                     self.comb += serdes[1].tx_polarity.eq(name == "host") # Per lane polarity (6.13.7).
 
-            if with_core and (name == "host"):
+            if host_link and (name == "host"):
+                # Host Link Layer (Downstream Port).
+                self.host_usb3_link = host_usb3_link = renamer(USB3LinkLayer(link_phy,
+                    sys_clk_freq = link_clk_freq,
+                    role         = "host"))
+                self.host_model = host_model = renamer(USB3HostLinkTest(host_usb3_link,
+                    idle_cycles = int(25e-6*link_clk_freq)))
+                self.host_pm_recovery = Signal() # No script directed Recovery.
+                self.comb += host_model.enable.eq(ltssm.u0)
+            elif with_core and (name == "host"):
                 # Scripted host Link/Protocol Layer (link initialization, enumeration).
                 # Gen 2: no Gen 1 SKP Ordered Sets/packets offsets in the script (Gen 2 SKP Ordered
                 # Sets by the Gen2TX, packets re-aligned by the Gen 2 framing).
@@ -606,7 +718,7 @@ class USB3PIPESim(SoCMini):
                 checkers[name] = checker
 
             # LTSSM lower-layer inputs: no PM activity (link activity from the native core).
-            if not (with_core and (name == "dev")):
+            if not (with_core and ((name == "dev") or host_link)):
                 self.comb += ltssm.link_activity.eq(1)
 
             phys[name]     = phy
@@ -670,9 +782,14 @@ class USB3PIPESim(SoCMini):
                 end_timer.wait.eq(script_end),
                 done.eq(end_timer.done),
             ]
+            # Host directed Recovery: requested by the Host Link Layer with host_link (it drives the
+            # LTSSM's directed_recovery).
+            host_directed_recovery = phys["host"].ltssm.directed_recovery
+            if host_link:
+                host_directed_recovery = self.host_usb3_link.dbg_recovery_request
             if (not host_recovery) and (not host_hot_reset) and hasattr(self, "host_pm_recovery"):
                 # Script directed Recovery (PM_RECOVERY).
-                self.sync += phys["host"].ltssm.directed_recovery.eq(self.host_pm_recovery)
+                self.sync += host_directed_recovery.eq(self.host_pm_recovery)
             if host_hot_reset:
                 # Host directed to host_hot_reset Hot Resets from U0 once the script is done, each one
                 # requested at the U0 entry after the previous one (as a host resetting its port
@@ -685,7 +802,7 @@ class USB3PIPESim(SoCMini):
                 resets     = Signal(8)
                 self.specials += MultiReg(phys["dev"].ltssm.u0, dev_u0)
                 self.sync += [
-                    host_ltssm.directed_recovery.eq(self.host_pm_recovery),
+                    host_directed_recovery.eq(self.host_pm_recovery),
                     hot_reset.eq(host_ltssm.hot_reset),
                     If(host_model.done & ~requesting & host_ltssm.u0 & (resets < int(host_hot_reset)) &
                         ~host_ltssm.hot_reset,
@@ -713,10 +830,10 @@ class USB3PIPESim(SoCMini):
                 requested  = Signal()
                 self.specials += MultiReg(phys["dev"].ltssm.u0, dev_u0)
                 self.sync += [
-                    host_ltssm.directed_recovery.eq(self.host_pm_recovery),
+                    host_directed_recovery.eq(self.host_pm_recovery),
                     If(host_model.done & ~requested & host_ltssm.u0,
                         Display("HOST directed to Recovery"),
-                        host_ltssm.directed_recovery.eq(1),
+                        host_directed_recovery.eq(1),
                         requested.eq(1),
                     ),
                     If(requested & host_ltssm.recovery, recovered.eq(1)),
@@ -973,6 +1090,7 @@ def main():
     parser.add_argument("--no-host-skp",   action="store_true", help="No SKP Ordered Sets inserted by the Host model.")
     parser.add_argument("--host-latency",  default=256,         help="Host model latency before the Data stage requests (cycles).")
     parser.add_argument("--host-status-gap", default=64,        help="Host model gap between the Data stage ACK TP and the STATUS TP (cycles).")
+    parser.add_argument("--host-link",     action="store_true", help="Host Link Layer of the USB3 Core (Downstream Port) instead of the Host model: port configuration, then a SETUP DP acknowledged by the Device (--link-words also for the Host).")
     parser.add_argument("--host-pm",       action="store_true", help="Host model U1/U2 requests (LGO_U1/LGO_U2) after the enumeration.")
     parser.add_argument("--host-lpm",      action="store_true", help="Device Core with LPM, Host model U1/U2 entries/exits after the enumeration.")
     parser.add_argument("--lanes",         default=1,           help="Lanes (1: Gen 1x1, 2: Gen 1x2 with PRBS Link-Layer stand-ins, or the core with --lanes-core).", choices=["1", "2"])
@@ -1036,6 +1154,7 @@ def main():
         host_skp              = not args.no_host_skp,
         host_latency          = int(args.host_latency),
         host_status_gap       = int(args.host_status_gap),
+        host_link             = args.host_link,
         host_pm               = args.host_pm,
         host_itp              = args.host_itp,
         host_lpm              = args.host_lpm,
