@@ -4,7 +4,8 @@
 # Copyright (c) 2026 Florent Kermarrec <florent@enjoy-digital.fr>
 # SPDX-License-Identifier: BSD-2-Clause
 
-"""USB3 Link Layer (USB 3.2 chapter 7, SuperSpeed and SuperSpeedPlus operation, Upstream Port).
+"""USB3 Link Layer (USB 3.2 chapter 7): Upstream Port (role="device", SuperSpeed and SuperSpeedPlus
+operation) or Downstream Port (role="host", SuperSpeed operation).
 
 - RX: framing parser (Header Packets, Link Commands, Data Packet Payloads), CRCs checks.
 - Header Packets flow control (7.2.4.1): Header Sequence Numbers, Rx/Tx Header Buffers and credits
@@ -24,6 +25,18 @@
   forwarded for accepted U1/U2 entries. U1/U2 exit requested when packets are pending (exit through
   Recovery, Advertisements on U0 re-entry).
 - TX: framer (Link Commands, Header Packets, Data Packet Payloads with CRC-32/END framing).
+
+Downstream Port (role="host"), differences with the Upstream Port:
+- U0 keep-alive: LDN (7.5.6.1).
+- LMPs: Port Capability (Downstream Port), Port Configuration sent on the partner's Port Capability,
+  Port Configuration Response checked, all within tPortConfiguration of the U0 entry (8.4.5-8.4.7):
+  port_configured/port_config_error. Kept across Recovery and Hot Reset (7.4.2, 7.5.12.2: the port
+  configuration is unchanged by a Hot Reset), lost with the link (unplug, Warm Reset, eSS.Inactive),
+  an exchange not completed continues after a Recovery (7.5.6.2). Set Link Function/U2 Inactivity
+  Timeout LMPs (only sent by a Downstream Port) ignored.
+- LGO_U3 (only sent by a Downstream Port, 7.2.4.2.4) rejected with LXU, not forwarded to the LTSSM.
+- Link activity (tU0RecoveryTimeout, 7.5.6.2): received Link Commands only.
+- Host initiated U1/U2/U3 entries not supported (LTSSM tx_lgo_ux/tx_lpma requests not sent).
 
 The PHY is only accessed through its Link interface (see usb3_pipe.phy.USB3PHY): sink/source data/
 ctrl words, u0/u1/u2/polling_idle/hot_reset/rx_keep status, lgo_u1/lgo_u2/lgo_u3/tx_lau/tx_lxu/lpma
@@ -48,11 +61,21 @@ from usb3_core.endpoints import MAX_PACKET_SIZE
 
 LINK_HP_BUFFERS = 4 # Rx/Tx Header Buffers (SuperSpeed).
 
-# Port Capability LMP (8.4.5): 5Gbps, 4 Rx Header Buffers, Upstream Port.
+# Port Capability LMP (8.4.5): 5Gbps, 4 Rx Header Buffers, Upstream Port or Downstream Port.
 PORT_CAP_DW0      = TYPE_LMP | (LMP_SUB_PORT_CAP      << 5) | (1 << 9)
 PORT_CAP_DW1      = LINK_HP_BUFFERS | (0b10 << 16)
+PORT_CAP_DW1_HOST = LINK_HP_BUFFERS | (0b01 << 16)
+# Port Configuration LMP (8.4.6, Downstream Port): 5Gbps selected.
+PORT_CFG_DW0      = TYPE_LMP | (LMP_SUB_PORT_CFG      << 5) | (1 << 9)
 # Port Configuration Response LMP (8.4.7): 5Gbps accepted.
 PORT_CFG_RESP_DW0 = TYPE_LMP | (LMP_SUB_PORT_CFG_RESP << 5) | (1 << 9)
+
+# tPortConfiguration (Table 8-36): U0 entry to the completed LMPs exchange.
+PORT_CONFIGURATION_TIME = 20e-6
+
+# LTSSM states passed through by the Downstream Port (port_state).
+PORT_STATES = ["u0", "u1", "u2", "u3", "recovery", "polling_idle", "hot_reset", "ess_inactive",
+    "compliance", "loopback"]
 
 # USB3 Link Layer ----------------------------------------------------------------------------------
 
@@ -64,6 +87,7 @@ class USB3LinkLayer(LiteXModule):
     - sys_clk_freq, timer_scale: timers.
     - ssp_tt: {ept: Transfer Type} of the endpoints for the SuperSpeedPlus ACK TPs/DPHs.
     - crc32_cascade: cascaded CRC-32 stages (small FPGAs).
+    - role: "device" (Upstream Port) or "host" (Downstream Port, SuperSpeed operation only).
 
     Protocol Layer interface:
     - rx_hp: received Header Packets (in order); rx_dpp: received DPP words (with ept/setup),
@@ -71,8 +95,16 @@ class USB3LinkLayer(LiteXModule):
     - tx_hp: Header Packets to send; tx_dpp: DPP words to send.
     - Control/status: lpm_enable, pm_busy, ready, reset; statistics: rx_lbad, tx_retry,
       recovery_req; dbg_* probes for the traces/throughput profile (bench/usb3_soc.py).
+    - role="host": port_configured, port_config_error, port_state (PORT_STATES of the PHY's LTSSM).
+      The LTSSM is not directed to eSS.Inactive on port_config_error (7.5.6.2): left to the port
+      logic (ex: Warm Reset with the PHY's warm_reset_req).
     """
-    def __init__(self, phy, sys_clk_freq, timer_scale=1, ssp_tt={}, crc32_cascade=False):
+    def __init__(self, phy, sys_clk_freq, timer_scale=1, ssp_tt={}, crc32_cascade=False,
+        role="device"):
+        assert role in ["device", "host"], f"role: device or host ({role})."
+        host = (role == "host")
+        assert not (host and phy.ssp_capable), "role=host: SuperSpeed operation only."
+
         # PHY Link Layer words (32-bit), word pairs (64-bit, USB3PHY link_words=2) or word quads
         # (128-bit, USB3PHY link_words=4): DPP words of 32, 64 or 128 bits (4, 8 or 16 bytes per
         # cycle in the DPPs).
@@ -94,6 +126,10 @@ class USB3LinkLayer(LiteXModule):
         self.pm_busy      = Signal() # i: Upper layers busy (ex: ACK TP expected): LGO_Ux rejected.
         self.ready        = Signal() # o: U0 and link initialized (Advertisement received).
         self.reset        = Signal() # o: Link reset (Polling/Hot Reset): Protocol Layer reset.
+        if host:
+            self.port_configured   = Signal() # o: Port Configuration accepted by the partner.
+            self.port_config_error = Signal() # o: LMPs exchange not completed or rejected.
+            self.port_state = Record([(name, 1) for name in PORT_STATES]) # o: LTSSM state.
 
         # Statistics.
         self.rx_lbad      = Signal(16) # o: LBAD sent (received Header Packets errors).
@@ -517,7 +553,8 @@ class USB3LinkLayer(LiteXModule):
         self.sync += If(dpp_end | dpp_missing, dpp_expect.eq(0))
 
         # Link activity (U0 Recovery timeout of the LTSSM): any received packet/Link Command.
-        self.sync += phy.link_activity.eq(hp_check | lc_check | dpp_end)
+        # Downstream Port: Link Commands only (7.5.6.2).
+        self.sync += phy.link_activity.eq(lc_check if host else (hp_check | lc_check | dpp_end))
 
         # RX Header Buffers ------------------------------------------------------------------------
         rx_buffers = 2*LINK_HP_BUFFERS if ssp_capable else LINK_HP_BUFFERS # Type 1 + Type 2.
@@ -616,6 +653,8 @@ class USB3LinkLayer(LiteXModule):
         # c. No pending packets for transmission (Link Layer LMPs, Protocol Layer Header Packets).
         # d. Not rejected by the upper layers (pm_busy: ex ACK TP expected for a sent DP).
         # LGO_U3 always accepted (7.2.4.2.4). Forwarded to the LTSSM (it requests LAU), else LXU.
+        # Downstream Port: LGO_U3 is not a valid request of an Upstream Port, rejected (a received
+        # LGO_Ux is acknowledged with LAU or LXU, 7.5.6.1: no PM_LC_TIMER Recovery of the partner).
         lpm_idle = Signal()
         self.comb += lpm_idle.eq(adv_received &
             (lgood_seq == rx_seq) & (lcrd_pending == 0) & (lcrd2_pending == 0) &
@@ -632,7 +671,8 @@ class USB3LinkLayer(LiteXModule):
             lgo_u12_accept = 0 # No PHY U1/U2 support: LGO_U1/LGO_U2 always rejected (LXU).
         self.comb += [
             lgo_u12.eq(lc_lgo & (lc_info[0:2] != 3)),
-            lgo_fwd.eq(lc_lgo & ((lc_info[0:2] == 3) | lgo_u12_accept)),
+            lgo_fwd.eq((lgo_u12 & lgo_u12_accept) if host else
+                (lc_lgo & ((lc_info[0:2] == 3) | lgo_u12_accept))),
         ]
         self.sync += [
             phy.lgo_u1.eq(lgo_fwd & (lc_info[0:2] == 1)),
@@ -716,6 +756,8 @@ class USB3LinkLayer(LiteXModule):
         tx_push_dpp  = Signal()
         tx_dw1       = Signal(32)
         tx_hp_full   = Signal() # No buffer for the Protocol Layer Header Packet.
+        port_cap_dw1 = PORT_CAP_DW1_HOST if host else PORT_CAP_DW1
+        port_cfg_dw0 = PORT_CFG_DW0      if host else PORT_CFG_RESP_DW0
         self.comb += [
             tx_hp_full.eq(Mux(ssp,
                 Mux(is_type2(self.tx_hp.dw0, tx_dw1), tx_full2, tx_full1) | tx_push_busy,
@@ -725,9 +767,9 @@ class USB3LinkLayer(LiteXModule):
             # SuperSpeedPlus operation: Link Speed and Num HP Buffers fields reserved (zero, 8.4.5).
             If(portcap_pending,
                 lmp_push_dw0.eq(Mux(ssp, PORT_CAP_DW0 & ~(0x7f << 9), PORT_CAP_DW0)),
-                lmp_push_dw1.eq(Mux(ssp, PORT_CAP_DW1 & ~0xff,        PORT_CAP_DW1)),
+                lmp_push_dw1.eq(Mux(ssp, port_cap_dw1 & ~0xff,        port_cap_dw1)),
             ).Else(
-                lmp_push_dw0.eq(Mux(ssp, PORT_CFG_RESP_DW0 & ~(0x7f << 9), PORT_CFG_RESP_DW0)),
+                lmp_push_dw0.eq(Mux(ssp, port_cfg_dw0 & ~(0x7f << 9), port_cfg_dw0)),
             ),
             self.tx_hp.ready.eq(self.ready & ~tx_hp_full & ~lmp_push & ~pm_accepted),
             If(lmp_push,
@@ -870,7 +912,7 @@ class USB3LinkLayer(LiteXModule):
                 ).Elif(can_send_hp,
                     start_hp.eq(1)
                 ).Elif(lup_pending,
-                    sel_lup.eq(1), lc_sel.eq(LCMD_LUP)
+                    sel_lup.eq(1), lc_sel.eq(LCMD_LDN if host else LCMD_LUP)
                 )
             ),
         ]
@@ -1109,7 +1151,7 @@ class USB3LinkLayer(LiteXModule):
             )
 
         # Timers -----------------------------------------------------------------------------------
-        # U0 keep-alive: LUP when nothing sent for 10us (7.5.6.1).
+        # U0 keep-alive: LUP (Downstream Port: LDN) when nothing sent for 10us (7.5.6.1).
         self.t_lup = t_lup = WaitTimer(scaled(10e-6))
         self.comb += t_lup.wait.eq(u0 & ~pm_block & ~tx_sent_lc & ~lc_sent & ~tx_sent_hp & ~lup_pending)
         # PENDING_HP_TIMER (10us, Table 7-7): Header Packets sent and not acknowledged,
@@ -1137,6 +1179,69 @@ class USB3LinkLayer(LiteXModule):
         self.t_credit_hp = t_credit_hp = WaitTimer(scaled(5e-3))
         self.comb += t_credit_hp.wait.eq(u0 & ~pm_block & ~lc_lcrd &
             ((remote_credits != LINK_HP_BUFFERS) | (ssp & (remote_credits2 != LINK_HP_BUFFERS))))
+
+        # LMPs received ----------------------------------------------------------------------------
+        if host:
+            # Port configuration (8.4.5-8.4.7): the partner's Port Capability (5Gbps, able to be an
+            # Upstream Port) is answered with a Port Configuration, its Response completes the
+            # exchange. A partner sending its Port Capability again (ex: after a Hot Reset) is
+            # configured again: port_configured kept, tPortConfiguration from this Port Capability.
+            port_cap_ok   = Signal()
+            port_resp_ok  = Signal()
+            portcfg_wait  = Signal() # Port Configuration sent, Response expected.
+            portcfg_busy  = Signal() # Port Capability received, exchange not completed.
+            self.t_port_config = t_port_config = WaitTimer(scaled(PORT_CONFIGURATION_TIME))
+            self.comb += [
+                port_cap_ok.eq(rx_buffer.source.dw0[9] & rx_buffer.source.dw1[17]),
+                port_resp_ok.eq(rx_buffer.source.dw0[9]),
+                t_port_config.wait.eq(u0 & (~self.port_configured | portcfg_busy) &
+                    ~self.port_config_error),
+            ]
+            for name in PORT_STATES:
+                self.comb += getattr(self.port_state, name).eq(getattr(phy, name))
+            port_config_failed = [self.port_configured.eq(0), self.port_config_error.eq(1)]
+            self.sync += [
+                If(lmp_push & ~portcap_pending, portcfg_wait.eq(1)),
+                # (wait: done stays set 1 cycle after it.)
+                If(t_port_config.wait & t_port_config.done, *port_config_failed),
+                If(lmp_pop & ~self.port_config_error,
+                    If((lmp_sub == LMP_SUB_PORT_CAP) & ~port_cap_ok, *port_config_failed),
+                    If((lmp_sub == LMP_SUB_PORT_CFG_RESP) & portcfg_wait,
+                        portcfg_wait.eq(0),
+                        portcfg_busy.eq(0),
+                        If(port_resp_ok,
+                            self.port_configured.eq(1),
+                            self.port_config_error.eq(0), # tPortConfiguration on this cycle.
+                        ).Else(
+                            *port_config_failed
+                        )
+                    ),
+                ),
+                # Hot Reset: configuration kept, exchange run again if not completed.
+                If(self.reset,
+                    portcfg_wait.eq(0),
+                    portcfg_busy.eq(0),
+                    self.port_config_error.eq(0),
+                ),
+                # Configuration lost with the link (unplug, Warm Reset). The LTSSM's recovery status
+                # is still set in eSS.Inactive.
+                If(phy.ess_inactive |
+                    ~(phy.u0 | phy.u1 | phy.u2 | phy.u3 | phy.recovery | phy.hot_reset),
+                    self.port_configured.eq(0)
+                ),
+            ]
+            lmp_rx = [
+                If((lmp_sub == LMP_SUB_PORT_CAP) & port_cap_ok & ~self.port_config_error,
+                    portcfg_pending.eq(1),
+                    portcfg_busy.eq(1),
+                ),
+            ]
+        else:
+            lmp_rx = [
+                If(lmp_sub == LMP_SUB_PORT_CFG,      portcfg_pending.eq(1)),
+                If(lmp_sub == LMP_SUB_SET_LINK_FUNC, force_pm_accept.eq(rx_buffer.source.dw0[10])),
+                If(lmp_sub == LMP_SUB_U2_INACT,      u2_timeout.eq(rx_buffer.source.dw0[9:17])),
+            ]
 
         # Flow Control -----------------------------------------------------------------------------
         # Credits of the Header Packets to retransmit on LBAD (sent, not acknowledged) per type:
@@ -1232,11 +1337,7 @@ class USB3LinkLayer(LiteXModule):
                 ((tx_sent_lc & sel_lcrd2) | (lc_sent & lc_sel_lcrd2))),
 
             # LMPs received.
-            If(lmp_pop,
-                If(lmp_sub == LMP_SUB_PORT_CFG,      portcfg_pending.eq(1)),
-                If(lmp_sub == LMP_SUB_SET_LINK_FUNC, force_pm_accept.eq(rx_buffer.source.dw0[10])),
-                If(lmp_sub == LMP_SUB_U2_INACT,      u2_timeout.eq(rx_buffer.source.dw0[9:17])),
-            ),
+            If(lmp_pop, *lmp_rx),
 
             # Link Power Management.
             If(phy.tx_lau, lau_pending.eq(1)),
